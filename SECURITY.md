@@ -5,7 +5,7 @@
 `openchamber-antigravity-acp` runs inside the OpenCode v2 server process on the host where `agy` is installed:
 
 - **Official stdio child process:** Spawns Google's official `agy acp --stdio --process-per-session` binary as the current OS user, scrubbing ambient `GEMINI_API_KEY` / `GOOGLE_API_KEY` / `GOOGLE_APPLICATION_CREDENTIALS` when using `oauth-personal` or `oauth-business`.
-- **Authenticated loopback MCP relay:** Binds an ephemeral TCP port strictly on `127.0.0.1` only when Code Mode is active, authenticated via a per-process 24-byte random `Authorization: Bearer <token>` header.
+- **Authenticated loopback MCP relay & extension service:** Binds ephemeral TCP ports strictly on `127.0.0.1`, authenticated via constant-time (`crypto.timingSafeEqual`) per-process `Authorization: Bearer <token>` verification, strict request-path validation, and bounded HTTP request body caps (`4 MiB` on MCP relay, `64 KiB` on OpenChamber status/quota service).
 - **Private `sudo` secret redirection (Linux/macOS + OpenChamber):** When `openchamber_secret` is available on POSIX hosts, interactive `sudo` commands are intercepted before native execution and routed through OpenChamber's private `secret.run` card using a `0700` ephemeral `SUDO_ASKPASS` directory (`/dev/shm` preferred, cleaned unconditionally on `EXIT INT TERM HUP`) while unsetting `SUDO_PASSWORD` from child environments and keeping `stdin` intact.
 - **Prompt & resource sanitization:** Strips internal OpenCode control signatures (`tools.opencode.*`, `session_move`) and allowlists only safe session resources before exposing them over MCP.
 

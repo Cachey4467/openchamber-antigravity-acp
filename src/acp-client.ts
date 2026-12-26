@@ -592,6 +592,7 @@ export class AcpProcess {
   private nextId = 1
   private pending = new Map<number, PendingRpc>()
   private buffer = ""
+  private stderrBuffer = ""
   private decoder = new StringDecoder("utf8")
   private stderrDecoder = new StringDecoder("utf8")
   private stderrLines: string[] = []
@@ -667,13 +668,29 @@ export class AcpProcess {
       }
     })
 
-    this.proc.stderr.on("data", (chunk: Buffer) => {
-      const text = this.stderrDecoder.write(chunk)
-      for (const line of text.split(/\r?\n/)) {
-        if (!line.trim()) continue
-        this.stderrLines.push(line)
-        if (this.stderrLines.length > MAX_STDERR_LINES) this.stderrLines.shift()
+    this.proc.stdout.on("end", () => {
+      const rem = (this.buffer + this.decoder.end()).trim()
+      this.buffer = ""
+      if (rem.length > 0 && rem.length <= MAX_STDOUT_BUFFER_BYTES) {
+        this.handleLine(rem)
       }
+    })
+
+    this.proc.stderr.on("data", (chunk: Buffer) => {
+      this.stderrBuffer += this.stderrDecoder.write(chunk)
+      if (this.stderrBuffer.length > 64 * 1024) {
+        this.stderrBuffer = this.stderrBuffer.slice(-32 * 1024)
+      }
+      let nl: number
+      while ((nl = this.stderrBuffer.indexOf("\n")) !== -1) {
+        const line = this.stderrBuffer.slice(0, nl).replace(/\r$/, "")
+        this.stderrBuffer = this.stderrBuffer.slice(nl + 1)
+        this.pushStderrLine(line)
+      }
+    })
+
+    this.proc.stderr.on("end", () => {
+      this.flushStderrBuffer()
     })
 
     this.proc.on("error", (err) => {
@@ -687,6 +704,7 @@ export class AcpProcess {
 
     this.proc.on("exit", (code, signal) => {
       this.closed = true
+      this.flushStderrBuffer()
       const tail = this.stderrLines.join("\n")
       this.failAllPending(
         new Error(
@@ -698,6 +716,7 @@ export class AcpProcess {
 
     this.proc.on("close", (code, signal) => {
       this.closed = true
+      this.flushStderrBuffer()
       const tail = this.stderrLines.join("\n")
       this.failAllPending(
         new Error(
@@ -710,6 +729,21 @@ export class AcpProcess {
 
   get isClosed(): boolean {
     return this.closed
+  }
+
+  private pushStderrLine(line: string): void {
+    if (!line.trim()) return
+    this.stderrLines.push(line)
+    if (this.stderrLines.length > MAX_STDERR_LINES) this.stderrLines.shift()
+  }
+
+  private flushStderrBuffer(): void {
+    const rem = this.stderrBuffer + this.stderrDecoder.end()
+    this.stderrBuffer = ""
+    if (!rem) return
+    for (const line of rem.split(/\r?\n/)) {
+      this.pushStderrLine(line)
+    }
   }
 
   private failOnStdinBroken(err: Error): void {
@@ -903,9 +937,25 @@ export class AcpProcess {
       return
     }
 
+    if (!msg || typeof msg !== "object" || Array.isArray(msg)) {
+      this.options.onLog?.("warn", "Ignoring non-object ACP JSON frame", {
+        line: line.slice(0, 500),
+      })
+      return
+    }
+
+    const hasRequestId = typeof msg.id === "number" || typeof msg.id === "string"
+
     // Response to an outbound request
-    if (msg.id !== undefined && msg.method === undefined) {
-      const entry = this.pending.get(Number(msg.id))
+    if (msg.method === undefined && msg.id !== undefined) {
+      if (!hasRequestId) {
+        this.options.onLog?.("warn", "Ignoring ACP response frame with null/non-scalar id", {
+          error: msg.error,
+        })
+        return
+      }
+      const numericId = Number(msg.id)
+      const entry = Number.isInteger(numericId) ? this.pending.get(numericId) : undefined
       if (!entry) {
         this.options.onLog?.("debug", "Ignoring late ACP response for removed request", {
           id: msg.id,
@@ -918,7 +968,7 @@ export class AcpProcess {
           entry.signal.removeEventListener("abort", entry.onAbort)
         } catch {}
       }
-      this.pending.delete(Number(msg.id))
+      this.pending.delete(numericId)
       if (msg.error) {
         const err = new Error(
           typeof msg.error.message === "string"
@@ -934,13 +984,13 @@ export class AcpProcess {
       return
     }
 
-    // Server -> Client request (e.g. session/request_permission)
-    if (msg.id !== undefined && typeof msg.method === "string") {
+    // Server -> Client request (e.g. session/request_permission, elicitation/create)
+    if (hasRequestId && typeof msg.method === "string") {
       void this.handleServerRequest(msg.id, msg.method, msg.params)
       return
     }
 
-    // Notification
+    // Notification (`id` omitted or `null`)
     if (msg.method === "session/update" && msg.params?.update) {
       const sid = String(msg.params.sessionId ?? "")
       const upd = msg.params.update as AcpSessionUpdate

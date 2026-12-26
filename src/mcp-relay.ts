@@ -44,10 +44,82 @@ export interface McpRelayHandlers {
   readonly getInstructions?: (sessionID: string) => string | undefined
 }
 
+export interface McpRelayOptions {
+  readonly maxBodyBytes?: number
+}
+
+export const DEFAULT_MAX_MCP_BODY_BYTES = 4 * 1024 * 1024
+
 const DEFAULT_RELAY_INSTRUCTIONS = [
   "OpenCode workspace tool relay.",
   "Use relayed tools (such as `execute` for OpenCode Code Mode JS or `subagent` when available) and `list_resources(ServerName=\"oc\")` / `read_resource(ServerName=\"oc\", Uri=...)` to read dynamic session context and workspace catalogs on demand.",
 ].join(" ")
+
+export function verifyBearerHeader(
+  authHeader: string | readonly string[] | undefined,
+  expectedToken: string,
+): boolean {
+  if (typeof authHeader !== "string" || !expectedToken) return false
+  const expected = Buffer.from(`Bearer ${expectedToken}`, "utf8")
+  const actual = Buffer.from(authHeader, "utf8")
+  if (actual.byteLength !== expected.byteLength) return false
+  return crypto.timingSafeEqual(actual, expected)
+}
+
+class PayloadTooLargeError extends Error {
+  constructor(readonly limitBytes: number) {
+    super(`MCP request body exceeded ${limitBytes} bytes`)
+    this.name = "PayloadTooLargeError"
+  }
+}
+
+function readBoundedRequestBody(req: http.IncomingMessage, maxBytes: number): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    const chunks: Buffer[] = []
+    let total = 0
+    let settled = false
+
+    const cleanup = () => {
+      req.off("data", onData)
+      req.off("end", onEnd)
+      req.off("error", onError)
+    }
+
+    const onData = (chunk: Buffer | string) => {
+      if (settled) return
+      const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk
+      total += buf.byteLength
+      if (total > maxBytes) {
+        settled = true
+        cleanup()
+        try {
+          req.pause()
+        } catch {}
+        reject(new PayloadTooLargeError(maxBytes))
+        return
+      }
+      chunks.push(buf)
+    }
+
+    const onEnd = () => {
+      if (settled) return
+      settled = true
+      cleanup()
+      resolve(Buffer.concat(chunks).toString("utf8"))
+    }
+
+    const onError = (err: Error) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(err)
+    }
+
+    req.on("data", onData)
+    req.on("end", onEnd)
+    req.on("error", onError)
+  })
+}
 
 export function normalizeMcpInputSchema(schema: any): Record<string, any> {
   if (!schema || typeof schema !== "object") {
@@ -72,8 +144,17 @@ export class McpRelayServer {
   private generation = 0
   private startPromise?: Promise<void>
 
-  constructor(private readonly handlers: McpRelayHandlers) {
+  private readonly maxBodyBytes: number
+
+  constructor(
+    private readonly handlers: McpRelayHandlers,
+    options?: McpRelayOptions,
+  ) {
     this.token = crypto.randomBytes(24).toString("hex")
+    this.maxBodyBytes =
+      options?.maxBodyBytes && options.maxBodyBytes > 0
+        ? options.maxBodyBytes
+        : DEFAULT_MAX_MCP_BODY_BYTES
   }
 
   async start(): Promise<void> {
@@ -211,21 +292,40 @@ export class McpRelayServer {
   private async handleHttp(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     try {
       const auth = req.headers["authorization"]
-      if (auth !== `Bearer ${this.token}`) {
+      if (!verifyBearerHeader(auth, this.token)) {
         res.writeHead(401, { "Content-Type": "application/json" })
         res.end(JSON.stringify({ error: "Unauthorized" }))
         return
       }
 
       const rawUrl = req.url ?? "/"
-      const pathname = new URL(rawUrl, "http://127.0.0.1").pathname
+      if (!rawUrl.startsWith("/") || rawUrl.startsWith("//")) {
+        res.writeHead(400, { "Content-Type": "application/json" })
+        res.end(JSON.stringify({ error: "Bad request URL" }))
+        return
+      }
+      let pathname: string
+      try {
+        pathname = new URL(rawUrl, "http://127.0.0.1").pathname
+      } catch {
+        res.writeHead(400, { "Content-Type": "application/json" })
+        res.end(JSON.stringify({ error: "Bad request URL" }))
+        return
+      }
       const match = /^\/mcp\/([^/]+)$/.exec(pathname)
       if (!match) {
         res.writeHead(404, { "Content-Type": "application/json" })
         res.end(JSON.stringify({ error: "Not found" }))
         return
       }
-      const sessionID = decodeURIComponent(match[1])
+      let sessionID: string
+      try {
+        sessionID = decodeURIComponent(match[1])
+      } catch {
+        res.writeHead(400, { "Content-Type": "application/json" })
+        res.end(JSON.stringify({ error: "Malformed session identifier" }))
+        return
+      }
 
       if (req.method === "DELETE" || req.method === "GET") {
         // Session teardown / unsupported SSE GET -> 200/405 clean response
@@ -240,11 +340,34 @@ export class McpRelayServer {
         return
       }
 
-      const chunks: Buffer[] = []
-      for await (const chunk of req) {
-        chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk)
+      let rawBody: string
+      try {
+        rawBody = await readBoundedRequestBody(req, this.maxBodyBytes)
+      } catch (err) {
+        if (err instanceof PayloadTooLargeError) {
+          const body = Buffer.from(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: null,
+              error: { code: -32600, message: err.message },
+            }),
+            "utf8",
+          )
+          res.writeHead(413, {
+            "Content-Type": "application/json",
+            "Content-Length": String(body.byteLength),
+            Connection: "close",
+          })
+          res.end(body, () => {
+            try {
+              req.destroy()
+            } catch {}
+          })
+          return
+        }
+        throw err
       }
-      const rawBody = Buffer.concat(chunks).toString("utf8")
+
       let msg: any
       try {
         msg = JSON.parse(rawBody)
@@ -254,9 +377,33 @@ export class McpRelayServer {
         return
       }
 
+      if (!msg || typeof msg !== "object" || Array.isArray(msg)) {
+        res.writeHead(400, { "Content-Type": "application/json" })
+        res.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: null,
+            error: { code: -32600, message: "Invalid Request" },
+          }),
+        )
+        return
+      }
+
       const id = msg.id
-      const method = String(msg.method ?? "")
-      const params = msg.params ?? {}
+      const method = typeof msg.method === "string" ? msg.method : ""
+      if (!method) {
+        res.writeHead(400, { "Content-Type": "application/json" })
+        res.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: typeof id === "number" || typeof id === "string" ? id : null,
+            error: { code: -32600, message: "Invalid Request: method must be a non-empty string" },
+          }),
+        )
+        return
+      }
+      const params =
+        msg.params && typeof msg.params === "object" && !Array.isArray(msg.params) ? msg.params : {}
 
       // Notification
       if (id === undefined || id === null) {

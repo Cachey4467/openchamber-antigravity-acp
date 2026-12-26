@@ -159,7 +159,7 @@ Registered server-side via OpenCode's `command.transform` API, so they work in *
 
 For **OpenChamber `v2.8.0+`** users (both same-host and browser/desktop clients connected to a **remote headless OpenCode server**), this repository is **directly installable as a zero-dependency OpenChamber extension**:
 
-1. **1-Click Git Install (Recommended):** Open OpenChamber **Settings -> Extensions -> Install from Git URL**, paste `https://github.com/Cachey4467/openchamber-antigravity-acp`, and approve the `service` (`agy`) capability (or upload `openchamber-acp-status-v0.9.0.zip` from GitHub Releases / **Add folder** `extensions/openchamber-acp-status`).
+1. **1-Click Git Install (Recommended):** Open OpenChamber **Settings -> Extensions -> Install from Git URL**, paste `https://github.com/Cachey4467/openchamber-antigravity-acp`, and approve the `service` (`agy`) capability (or upload `openchamber-acp-status-v1.0.0.zip` from GitHub Releases / **Add folder** `extensions/openchamber-acp-status`).
 2. **Automatic visual integration:**
    - Adds a theme-adaptive vector brand icon (`providerLogos`) for all `antigravity-acp/*` models across the model picker, chat headers, session rows, and Usage cards.
    - Registers a native **OpenChamber Usage Provider** (`provides: ["quota"]`) powering the header quota meter, **Settings -> Usage -> Antigravity ACP**, Desktop tray, and Mobile usage view via official `agy usage --json`.
@@ -178,6 +178,22 @@ For **OpenChamber `v2.8.0+`** users (both same-host and browser/desktop clients 
   - `reloadModels` (`{}`)
   - `getUsage` (`{ force?: boolean }`)
   - `getDiagnostics` (`{ sessionID?: string, forceUsage?: boolean }`)
+
+---
+
+## Troubleshooting
+
+Run `/agy-doctor` inside any chat session (or `bunx github:Cachey4467/openchamber-antigravity-acp doctor` from a terminal) first; it checks `agy` binary discovery, authentication, subscription quota pools, model catalog source, the `1,048,576`-token context limit, loopback `oc` MCP relay status, and active cooldowns with zero LLM token usage.
+
+| Symptom | Root Cause | Resolution |
+| :--- | :--- | :--- |
+| **`antigravity-acp/*` models do not appear after placing plugin in `plugins/`** | OpenCode's directory auto-scanner checks `dirent.isDirectory()` and skips top-level directory symlinks under `~/.config/opencode/plugins/`. | Install via `opencode plugin add github:Cachey4467/openchamber-antigravity-acp`, clone a real directory into `plugins/openchamber-antigravity-acp`, or register the path explicitly in `opencode.json` `"plugins"`, then restart OpenCode. |
+| **`ACP request authenticate timed out` on a remote SSH / headless Linux server** | `oauth-personal` / `oauth-business` attempted to open a local browser on a headless host without cached `agy` credentials. | Sign in once interactively on the server host via `agy login` (supports headless browser URL copy/paste), or export `GEMINI_API_KEY` (`ANTIGRAVITY_ACP_AUTH_METHOD=gemini-api-key`). |
+| **`Antigravity CLI ("agy") was not found`** | The OpenCode systemd/launchd service runs with a minimal `PATH` that excludes `~/.local/bin` or custom install directories. | Set `AGY_BIN=/full/path/to/agy` in the OpenCode service environment (and in OpenChamber **Settings -> Extensions -> Antigravity ACP** if running local quota checks). |
+| **Session reports `Cooldown · Ns` (`429` / quota reached)** | Upstream Antigravity returned an attempt-1 quota or permission rejection; the plugin trips a 60-second bucketed circuit breaker (`gemini` vs `claude-gpt`) instead of burning retries. | Run `/agy-usage` to inspect 5-hour and weekly pool reset times. While one pool cools down, you can switch immediately to a model in the other quota pool in the same thread. |
+| **Conversation lock contention (`conversation is currently open in another window/process`)** | Another IDE window or OpenCode daemon holds the SQLite conversation lock for the stored `acpSessionId`. | Handled automatically: `promptWithLockRecovery` detaches the locked ID and migrates the turn onto a fresh unlocked ACP session on the warm worker with a sanitized `16k` plain-text handoff. Run `/agy-reset` anytime to force a clean worker manually. |
+| **Interactive `sudo` hangs in terminal/headless sessions** | Native non-TTY child shells have no interactive password prompt unless `SUDO_ASKPASS` or `sudo -n` is configured. | In OpenChamber on Linux/macOS (Code Mode), interactive `sudo` automatically opens a private `openchamber_secret` password card. In Pure OpenCode TUI/headless runs, use `sudo -n` with scoped `NOPASSWD` rules. |
+| **Premature context compaction around ~216k tokens on Claude models** | Older plugin versions (`< v0.7.0`) inherited OpenCode 2.6+'s built-in 432k Claude context clamp. | Upgrade to `v1.0.0+` and restart OpenCode; verify `/agy-doctor` reports `Context Limit: 1,048,576`. |
 
 ---
 

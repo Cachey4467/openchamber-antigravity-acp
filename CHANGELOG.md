@@ -1,0 +1,48 @@
+# Changelog
+
+All notable changes to `openchamber-antigravity-acp` are documented in this file.
+
+## [1.0.0] - 2026-12-27
+
+### Hardening & Security
+- **ACP NDJSON Framing Resilience (`src/acp-client.ts`)**: Guarded `AcpProcess` stdout frame handling against non-object JSON primitives/arrays (`null`, booleans, numbers, arrays), prevented `id: null` JSON-RPC notifications from triggering spurious `-32601` error replies, added newline-free EOF stdout flushing, and line-buffered multi-chunk `stderr` diagnostics.
+- **Loopback `oc` MCP Relay Hardening (`src/mcp-relay.ts`)**: Added constant-time `crypto.timingSafeEqual` Bearer token verification, safe local URL and `decodeURIComponent` validation (`400 Bad Request` instead of `500`), bounded `4 MiB` HTTP request body enforcement (`413 Payload Too Large`), and strict JSON-RPC request object validation (`-32600 Invalid Request`).
+- **OpenChamber Extension Service Hardening (`extensions/openchamber-acp-status/service/acp-status.js`)**: Added constant-time Bearer token verification, guarded protocol-relative/malformed request URLs against unhandled promise rejections, validated plain-object `/status` action payloads, and ensured deterministic `413` responses before closing oversized request sockets.
+- **Production Fuzzing & Multi-Session Soak Verification (`test/v1-production-readiness.test.ts`)**: Added adversarial 1-byte split multi-byte UTF-8 framing tests, concurrent `AbortSignal` + `dispose()` race tests, HTTP fuzzing across both servers, and a 160-session lifecycle & heap reclamation soak test.
+- **Documentation**: Added a comprehensive **Troubleshooting** guide to `README.md`, updated `CONTRIBUTING.md` module architecture and `pacote` zero-prepare invariants, and added `CHANGELOG.md`.
+
+## [0.10.0] - 2026-12-27
+
+- Decomposed `src/session-bridge.ts` into focused deep modules (`src/bridge-policy.ts`, `src/elicitation-bridge.ts`, and `src/catalog-health-store.ts`) with full export compatibility.
+- Freed per-session `contextSnapshot` tool-schema and dynamic-resource heap buffers on `evictIdleProc` (retaining `lastRelayedToolCount` and persisted `acpSessionId`) and added `O(1)` cold-session map pruning (`maxColdSessions: 128`).
+
+## [0.9.0] - 2026-12-26
+
+- Fixed `opencode plugin add github:Cachey4467/openchamber-antigravity-acp` cold installs in single-file compiled OpenCode binaries by removing `pacote` prepare-trigger scripts from `package.json`.
+- Added root `"openchamber"` extension manifest for 1-click **Install from Git URL** in OpenChamber and zero-dependency `openchamber-antigravity-acp` CLI (`doctor`, `setup`, pure-Node PKZIP `pack-extension`).
+
+## [0.8.0] - 2026-12-26
+
+- Added zero-PII end-to-end diagnostics (`/agy-doctor`, `getDiagnostics` RPC, Desktop Command Palette action, and OpenChamber Work Status `Doctor` control).
+- Synced fallback catalog with `agy 1.6.4` (8 model families, 23 variant targets, native per-family default reasoning variants, and multimodal `["text", "image", "audio"]` input capabilities).
+
+## [0.7.0] - 2026-12-26
+
+- Added post-builtin `model.transform` hook restoring `antigravity-acp/*` models to `1,048,576` context tokens (preventing premature 216k compaction on Claude models) plus dynamic `usage_update.size` tracking.
+- Added transparent multi-process shared conversation lock recovery (`promptWithLockRecovery`), activity-aware 5m prompt inactivity watchdog, and Windows `AGY_CLI_DISABLE_AUTO_UPDATE=true` background spawn hardening.
+
+## [0.6.0] - 2026-12-26
+
+- Added zero-dependency OpenChamber `v2.8.0+` companion extension (`extensions/openchamber-acp-status/`) contributing vector `providerLogos`, native `quota` Usage provider, live Work Status quota bars, and optional remote/local OpenCode RPC session controls.
+
+## [0.5.1] - 2026-12-26
+
+- Migrated `./gui-experimental` to OpenCode `2.6.7+` native Psychoscript source plugin (`gui/plugin.toml` + `gui/init.ts`) with live quota bars and single-source `src/version.ts`.
+
+## [0.4.0] - 2026-12-26
+
+- Added universal server-side zero-token `/agy-*` slash commands, `getUsage` quota RPC (`agy usage --json`), streamed prose 429 false-abort protection (`extractStreamedApiErrorBanner`), and fault-isolated event subscriptions.
+
+## [0.3.2] - 2026-12-26
+
+- Initial open-source MIT release of `openchamber-antigravity-acp` across Linux, macOS, and Windows.

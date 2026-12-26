@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process"
+import crypto from "node:crypto"
 import fs from "node:fs"
 import http from "node:http"
 import os from "node:os"
@@ -848,9 +849,38 @@ export function createAcpExtensionController({
 
 const MAX_BODY_BYTES = 64 * 1024
 
-function sendJson(res, status, body) {
-  res.writeHead(status, { "Content-Type": "application/json" })
-  res.end(JSON.stringify(body))
+function verifyServiceBearer(authHeader, expectedToken) {
+  if (typeof authHeader !== "string" || typeof expectedToken !== "string" || !expectedToken) {
+    return false
+  }
+  const expected = Buffer.from(`Bearer ${expectedToken}`, "utf8")
+  const actual = Buffer.from(authHeader, "utf8")
+  if (actual.byteLength !== expected.byteLength) return false
+  return crypto.timingSafeEqual(actual, expected)
+}
+
+function parseSafeLocalUrl(rawUrl) {
+  const s = typeof rawUrl === "string" && rawUrl.length > 0 ? rawUrl : "/"
+  if (!s.startsWith("/") || s.startsWith("//")) return null
+  try {
+    return new URL(s, "http://127.0.0.1")
+  } catch {
+    return null
+  }
+}
+
+function sendJson(res, status, body, extraHeaders = undefined, onFinish = undefined) {
+  const payload = Buffer.from(JSON.stringify(body), "utf8")
+  res.writeHead(status, {
+    "Content-Type": "application/json",
+    "Content-Length": String(payload.byteLength),
+    ...(extraHeaders ?? {}),
+  })
+  if (typeof onFinish === "function") {
+    res.end(payload, onFinish)
+  } else {
+    res.end(payload)
+  }
 }
 
 function readBoundedBody(req, maxBytes = MAX_BODY_BYTES) {
@@ -859,112 +889,156 @@ function readBoundedBody(req, maxBytes = MAX_BODY_BYTES) {
     let total = 0
     let settled = false
 
-    req.on("data", (chunk) => {
+    const cleanup = () => {
+      req.off("data", onData)
+      req.off("end", onEnd)
+      req.off("error", onError)
+    }
+
+    const onData = (chunk) => {
       if (settled) return
-      total += chunk.length
+      const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk
+      total += buf.length
       if (total > maxBytes) {
         settled = true
+        cleanup()
+        try {
+          req.pause()
+        } catch {}
         const err = new Error("payload-too-large")
         err.code = "PAYLOAD_TOO_LARGE"
         reject(err)
-        req.destroy()
         return
       }
-      chunks.push(chunk)
-    })
+      chunks.push(buf)
+    }
 
-    req.on("end", () => {
+    const onEnd = () => {
       if (settled) return
       settled = true
+      cleanup()
       resolve(Buffer.concat(chunks).toString("utf8"))
-    })
+    }
 
-    req.on("error", (err) => {
+    const onError = (err) => {
       if (settled) return
       settled = true
+      cleanup()
       reject(err)
-    })
+    }
+
+    req.on("data", onData)
+    req.on("end", onEnd)
+    req.on("error", onError)
   })
 }
 
-export function createExtensionHttpServer({ serviceToken: expectedToken, controller: ctrl }) {
+export function createExtensionHttpServer({
+  serviceToken: expectedToken,
+  controller: ctrl,
+  maxBodyBytes = MAX_BODY_BYTES,
+}) {
   return http.createServer(async (req, res) => {
-    if (req.headers.authorization !== `Bearer ${expectedToken}`) {
-      sendJson(res, 401, { error: "unauthorized" })
-      return
-    }
-
-    const url = new URL(req.url ?? "/", "http://127.0.0.1")
-    if (url.pathname === "/health" && req.method === "GET") {
-      sendJson(res, 200, { ok: true })
-      return
-    }
-
-    if (url.pathname === QUOTA_PROVIDER_PATH && req.method === "POST") {
-      try {
-        const rawBody = await readBoundedBody(req)
-        const parsed = readQuotaProviderRequest(rawBody)
-        if (!parsed) {
-          sendJson(res, 400, { error: "invalid quota provider request" })
-          return
-        }
-        const data = await ctrl.readQuotaProviderData()
-        sendJson(res, 200, { ok: true, data })
-      } catch (err) {
-        if (err && err.code === "PAYLOAD_TOO_LARGE") {
-          sendJson(res, 413, { error: "payload-too-large" })
-          return
-        }
-        sendJson(res, 500, { error: "internal quota error" })
+    try {
+      if (!verifyServiceBearer(req.headers.authorization, expectedToken)) {
+        sendJson(res, 401, { error: "unauthorized" })
+        return
       }
-      return
-    }
 
-    if (url.pathname === STATUS_SECTION_PATH && req.method === "GET") {
-      try {
-        const sessionId = url.searchParams.get("sessionId") ?? ""
-        const directory = url.searchParams.get("directory") ?? ""
-        const view = await ctrl.readStatusSection({ sessionId, directory })
-        sendJson(res, 200, view)
-      } catch (err) {
-        sendJson(res, 500, {
-          message: err instanceof Error ? err.message : "Failed to read Antigravity ACP status",
-        })
+      const url = parseSafeLocalUrl(req.url)
+      if (!url) {
+        sendJson(res, 400, { error: "bad-request" })
+        return
       }
-      return
-    }
+      if (url.pathname === "/health" && req.method === "GET") {
+        sendJson(res, 200, { ok: true })
+        return
+      }
 
-    if (url.pathname === STATUS_SECTION_PATH && req.method === "POST") {
-      try {
-        const rawBody = await readBoundedBody(req)
-        let payload = null
+      if (url.pathname === QUOTA_PROVIDER_PATH && req.method === "POST") {
         try {
-          payload = rawBody ? JSON.parse(rawBody) : {}
-        } catch {
-          sendJson(res, 400, { message: "Invalid status action payload" })
-          return
+          const rawBody = await readBoundedBody(req, maxBodyBytes)
+          const parsed = readQuotaProviderRequest(rawBody)
+          if (!parsed) {
+            sendJson(res, 400, { error: "invalid quota provider request" })
+            return
+          }
+          const data = await ctrl.readQuotaProviderData()
+          sendJson(res, 200, { ok: true, data })
+        } catch (err) {
+          if (err && err.code === "PAYLOAD_TOO_LARGE") {
+            sendJson(res, 413, { error: "payload-too-large" }, { Connection: "close" }, () => {
+              try {
+                req.destroy()
+              } catch {}
+            })
+            return
+          }
+          sendJson(res, 500, { error: "internal quota error" })
         }
-        const sessionId = url.searchParams.get("sessionId") ?? String(payload?.sessionId ?? "")
-        const directory = url.searchParams.get("directory") ?? String(payload?.directory ?? "")
-        const out = await ctrl.handleStatusAction({
-          id: String(payload?.id ?? ""),
-          value: payload?.value !== undefined ? String(payload.value) : undefined,
-          sessionId,
-          directory,
-        })
-        sendJson(res, 200, out)
-      } catch (err) {
-        if (err && err.code === "PAYLOAD_TOO_LARGE") {
-          sendJson(res, 413, { message: "Payload too large" })
-          return
-        }
-        sendJson(res, 400, {
-          message: err instanceof Error ? err.message : "Action failed",
-        })
+        return
       }
-      return
-    }
 
-    sendJson(res, 404, { error: "not-found" })
+      if (url.pathname === STATUS_SECTION_PATH && req.method === "GET") {
+        try {
+          const sessionId = url.searchParams.get("sessionId") ?? ""
+          const directory = url.searchParams.get("directory") ?? ""
+          const view = await ctrl.readStatusSection({ sessionId, directory })
+          sendJson(res, 200, view)
+        } catch (err) {
+          sendJson(res, 500, {
+            message: err instanceof Error ? err.message : "Failed to read Antigravity ACP status",
+          })
+        }
+        return
+      }
+
+      if (url.pathname === STATUS_SECTION_PATH && req.method === "POST") {
+        try {
+          const rawBody = await readBoundedBody(req, maxBodyBytes)
+          let payload = null
+          try {
+            payload = rawBody ? JSON.parse(rawBody) : {}
+          } catch {
+            sendJson(res, 400, { message: "Invalid status action payload" })
+            return
+          }
+          if (!isPlainObject(payload)) {
+            sendJson(res, 400, { message: "Invalid status action payload" })
+            return
+          }
+          const sessionId = url.searchParams.get("sessionId") ?? String(payload?.sessionId ?? "")
+          const directory = url.searchParams.get("directory") ?? String(payload?.directory ?? "")
+          const out = await ctrl.handleStatusAction({
+            id: String(payload?.id ?? ""),
+            value: payload?.value !== undefined ? String(payload.value) : undefined,
+            sessionId,
+            directory,
+          })
+          sendJson(res, 200, out)
+        } catch (err) {
+          if (err && err.code === "PAYLOAD_TOO_LARGE") {
+            sendJson(res, 413, { message: "Payload too large" }, { Connection: "close" }, () => {
+              try {
+                req.destroy()
+              } catch {}
+            })
+            return
+          }
+          sendJson(res, 400, {
+            message: err instanceof Error ? err.message : "Action failed",
+          })
+        }
+        return
+      }
+
+      sendJson(res, 404, { error: "not-found" })
+    } catch {
+      if (!res.headersSent) {
+        sendJson(res, 500, { error: "internal-error" })
+      } else if (!res.writableEnded) {
+        res.end()
+      }
+    }
   })
 }
