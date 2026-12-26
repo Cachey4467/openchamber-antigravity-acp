@@ -119,6 +119,15 @@ import {
   type PendingMcpCall,
 } from "./turn-runtime.js"
 import {
+  AcpWorkerPool,
+  DEFAULT_MAIN_IDLE_TTL_MS,
+  DEFAULT_SUBAGENT_IDLE_TTL_MS,
+  DEFAULT_WARMED_IDLE_TTL_MS,
+  DEFAULT_WARM_SPARE_TTL_MS,
+  MAX_IDLE_SESSIONS,
+  type WarmSpare,
+} from "./worker-pool.js"
+import {
   SUDO_SECRET_ENV,
   parseSudoSecretCommand,
   type ParsedSudoSecretCommand,
@@ -127,7 +136,12 @@ import type { AcpDiagnosticsReport, AcpQuotaUsage } from "./rpc.js"
 
 export {
   ACP_DEFAULT_CONTEXT_LIMIT,
+  DEFAULT_MAIN_IDLE_TTL_MS,
   DEFAULT_MAX_CONCURRENT_AUXILIARY,
+  DEFAULT_SUBAGENT_IDLE_TTL_MS,
+  DEFAULT_WARMED_IDLE_TTL_MS,
+  DEFAULT_WARM_SPARE_TTL_MS,
+  MAX_IDLE_SESSIONS,
   MAX_REVERT_CHECKPOINTS,
   extractMcpWrapperServerName,
   extractPermissionResources,
@@ -265,24 +279,7 @@ interface BridgeSession {
   checkpointsLoaded?: boolean
 }
 
-interface WarmSpare {
-  proc: AcpProcess
-  cwd: string
-  holder: { owner?: BridgeSession }
-}
-
-/**
- * Upper bound on idle pre-warmed sessions. Clicking across many sessions must
- * not accumulate unbounded `agy acp` children; the LRU victim is torn down via
- * soft proc eviction (never a session with an active turn or an in-flight start).
- */
-const MAX_IDLE_WARMED_SESSIONS = 2
-export const MAX_IDLE_SESSIONS = 4
 export const MAX_COLD_SESSIONS = 128
-export const DEFAULT_MAIN_IDLE_TTL_MS = 30 * 60 * 1000
-export const DEFAULT_SUBAGENT_IDLE_TTL_MS = 5 * 60 * 1000
-export const DEFAULT_WARMED_IDLE_TTL_MS = 5 * 60 * 1000
-export const DEFAULT_WARM_SPARE_TTL_MS = 2 * 60 * 1000
 
 /**
  * Upper bound for waiting on a previously cancelled ACP prompt to settle
@@ -309,6 +306,7 @@ export class SessionBridgeManager {
   private readonly healthStore: CatalogAndHealthStore
   private readonly persistence: SessionPersistenceStore
   private readonly auxiliaryRunner: AuxiliaryRequestRunner
+  private readonly workerPool: AcpWorkerPool<BridgeSession>
   private sessions = new Map<string, BridgeSession>()
   private onStateChanged?: (sessionID: string) => void
   private createProcFn: (options: AcpProcessOptions) => AcpProcess
@@ -321,29 +319,23 @@ export class SessionBridgeManager {
   private readonly defaultContextLimit: number
   private readonly promptInactivityTimeoutMs: number
   private disposed = false
-  private activeProcs = new Set<AcpProcess>()
-  private intentionallyDisposed = new WeakSet<AcpProcess>()
-  private readonly maxIdleSessions: number
   private readonly maxColdSessions: number
-  private readonly mainIdleTtlMs: number
-  private readonly subagentIdleTtlMs: number
-  private readonly warmedIdleTtlMs: number
-  private readonly warmSpareTtlMs: number
-  private warmSpare?: WarmSpare
-  private warmSpareLock?: Promise<void>
-  private warmSpareTimer?: ReturnType<typeof setTimeout>
-  /**
-   * All currently connected idle sessions (warmed or post-turn), in LRU order
-   * (oldest first). Bounded by `maxIdleSessions` and per-type idle TTLs.
-   */
-  private idleSessions: string[] = []
-  /**
-   * OpenCode session IDs whose proc was installed by a background warm and
-   * which have not run a real turn yet (LRU order, oldest first). Bounded by
-   * MAX_IDLE_WARMED_SESSIONS so clicking across sessions can't accumulate
-   * unbounded idle `agy acp` children.
-   */
-  private warmedIdleSessions: string[] = []
+
+  private get activeProcs(): Set<AcpProcess> {
+    return this.workerPool.activeProcs
+  }
+
+  private get idleSessions(): string[] {
+    return this.workerPool.idleSessionIds
+  }
+
+  private get warmSpare(): WarmSpare<BridgeSession> | undefined {
+    return this.workerPool.currentWarmSpare
+  }
+
+  private get warmSpareTimer(): ReturnType<typeof setTimeout> | undefined {
+    return this.workerPool.currentWarmSpareTimer
+  }
 
   constructor(
     private readonly ctx: Plugin.Context,
@@ -421,12 +413,7 @@ export class SessionBridgeManager {
               )
             } catch {}
           })
-    this.maxIdleSessions = options?.maxIdleSessions ?? MAX_IDLE_SESSIONS
     this.maxColdSessions = options?.maxColdSessions ?? MAX_COLD_SESSIONS
-    this.mainIdleTtlMs = options?.mainIdleTtlMs ?? DEFAULT_MAIN_IDLE_TTL_MS
-    this.subagentIdleTtlMs = options?.subagentIdleTtlMs ?? DEFAULT_SUBAGENT_IDLE_TTL_MS
-    this.warmedIdleTtlMs = options?.warmedIdleTtlMs ?? DEFAULT_WARMED_IDLE_TTL_MS
-    this.warmSpareTtlMs = options?.warmSpareTtlMs ?? DEFAULT_WARM_SPARE_TTL_MS
     this.defaultContextLimit =
       parseContextLimit(options?.contextLimit) ??
       parseContextLimit(pluginOpts?.contextLimit) ??
@@ -436,6 +423,25 @@ export class SessionBridgeManager {
       options?.promptInactivityTimeoutMs ??
         parseOptionalTimeoutOption(pluginOpts?.promptInactivityTimeoutMs),
     )
+    this.workerPool = new AcpWorkerPool<BridgeSession>({
+      defaultCwd,
+      promptInactivityTimeoutMs: this.promptInactivityTimeoutMs,
+      maxIdleSessions: options?.maxIdleSessions,
+      mainIdleTtlMs: options?.mainIdleTtlMs,
+      subagentIdleTtlMs: options?.subagentIdleTtlMs,
+      warmedIdleTtlMs: options?.warmedIdleTtlMs,
+      warmSpareTtlMs: options?.warmSpareTtlMs,
+      createProc: (opts) => this.createProcFn(opts),
+      getSession: (sessionID) => this.sessions.get(sessionID),
+      onSessionUpdate: (owner, update) => this.handleAcpUpdate(owner, update),
+      onPermissionRequest: (owner, params) => this.handlePermissionRequest(owner, params),
+      onElicitationCreate: (owner, params) => this.handleElicitationCreate(owner, params),
+      onClaimedProcExit: (owner, proc, code, signal, tail) =>
+        this.handleProcExit(owner, proc, code, signal, tail),
+      onSessionStateChanged: (sessionID) => this.notifyChanged(sessionID),
+      onAfterIdleEvict: () => this.pruneColdSessions(),
+      isDisposed: () => this.disposed,
+    })
     this.healthStore = new CatalogAndHealthStore({
       ctx,
       defaultCwd,
@@ -461,11 +467,11 @@ export class SessionBridgeManager {
       healthStore: this.healthStore,
       createProc: (opts) => this.createProcFn(opts),
       registerActiveProc: (proc) => {
-        this.activeProcs.add(proc)
+        this.workerPool.registerProc(proc)
       },
       unregisterActiveProc: (proc, intentional) => {
-        if (intentional) this.intentionallyDisposed.add(proc)
-        this.activeProcs.delete(proc)
+        if (intentional) this.workerPool.markIntentionalDispose(proc)
+        else this.workerPool.unregisterProc(proc)
       },
       cleanConversations: (ids) => {
         this.persistence.scheduleConversationClean(ids)
@@ -1094,274 +1100,26 @@ export class SessionBridgeManager {
       }
       return this.getState(sessionID)
     }
-    void this.ensureWarmSpare().catch(() => {})
+    void this.workerPool.ensureWarmSpare().catch(() => {})
     return this.getState("")
   }
 
-  private ensureWarmSpare(): Promise<void> {
-    if (this.disposed) return Promise.resolve()
-    const existing = this.warmSpare
-    if (existing && !existing.proc.isClosed) return Promise.resolve()
-    if (existing) this.warmSpare = undefined
-    if (this.warmSpareLock) return this.warmSpareLock
-    const p = (async () => {
-      const holder: { owner?: BridgeSession } = {}
-      const proc = this.createProcFn({
-        cwd: this.defaultCwd,
-        dangerouslySkipPermissions: false,
-        promptInactivityTimeoutMs: this.promptInactivityTimeoutMs,
-        onUpdate: (_sid, update) => {
-          if (holder.owner) this.handleAcpUpdate(holder.owner, update)
-        },
-        onPermissionRequest: (params) =>
-          holder.owner
-            ? this.handlePermissionRequest(holder.owner, params)
-            : Promise.resolve({ outcome: "cancelled" as const }),
-        onElicitationCreate: (params) =>
-          holder.owner
-            ? this.handleElicitationCreate(holder.owner, params)
-            : Promise.reject(new Error("No active session for elicitation")),
-        onExit: (code, signal, tail) => {
-          this.activeProcs.delete(proc)
-          const owner = holder.owner
-          if (owner && owner.proc === proc) {
-            // Claimed and installed: standard session cleanup. Otherwise the
-            // spare was superseded before install — just drop the slot.
-            this.handleProcExit(owner, proc, code, signal, tail)
-          } else if (this.warmSpare?.proc === proc) {
-            this.clearWarmSpareTimer()
-            this.warmSpare = undefined
-          }
-        },
-      })
-      this.activeProcs.add(proc)
-      try {
-        await proc.initialize()
-        if (this.disposed) throw new PluginDisposedError()
-        try {
-          await proc.authenticate()
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err)
-          if (!/already (authenticated|logged in|signed in)/i.test(msg)) throw err
-        }
-        if (this.disposed) throw new PluginDisposedError()
-        if (proc.isClosed) throw new Error("warmed agy acp closed before use")
-        this.warmSpare = { proc, cwd: this.defaultCwd, holder }
-        this.armWarmSpareTimer()
-      } catch {
-        this.activeProcs.delete(proc)
-        try {
-          await proc.dispose()
-        } catch {}
-        if (this.warmSpare?.proc === proc) {
-          this.clearWarmSpareTimer()
-          this.warmSpare = undefined
-        }
-      }
-    })()
-    this.warmSpareLock = p.finally(() => {
-      this.warmSpareLock = undefined
-    })
-    return this.warmSpareLock
-  }
-
-  private clearWarmSpareTimer(): void {
-    if (this.warmSpareTimer) {
-      clearTimeout(this.warmSpareTimer)
-      this.warmSpareTimer = undefined
-    }
-  }
-
-  private armWarmSpareTimer(): void {
-    this.clearWarmSpareTimer()
-    if (this.disposed || this.warmSpareTtlMs <= 0) return
-    const timer = setTimeout(() => {
-      if (this.warmSpareTimer === timer) this.warmSpareTimer = undefined
-      void this.evictWarmSpare()
-    }, this.warmSpareTtlMs)
-    timer.unref?.()
-    this.warmSpareTimer = timer
-  }
-
-  private async evictWarmSpare(): Promise<void> {
-    this.clearWarmSpareTimer()
-    const spare = this.warmSpare
-    if (!spare || spare.holder.owner) return
-    this.warmSpare = undefined
-    this.intentionallyDisposed.add(spare.proc)
-    this.activeProcs.delete(spare.proc)
-    if (!spare.proc.isClosed) {
-      try {
-        await spare.proc.dispose()
-      } catch {}
-    }
-  }
-
-  private clearIdleTimer(s: BridgeSession | undefined): void {
-    if (s?.idleTimer) {
-      clearTimeout(s.idleTimer)
-      s.idleTimer = undefined
-    }
-  }
-
-  private untrackIdle(sessionID: string): void {
-    const idx = this.idleSessions.indexOf(sessionID)
-    if (idx !== -1) this.idleSessions.splice(idx, 1)
-  }
-
   private clearIdleTracking(sessionID: string): void {
-    this.untrackWarmedIdle(sessionID)
-    this.untrackIdle(sessionID)
-    this.clearIdleTimer(this.sessions.get(sessionID))
+    this.workerPool.clearIdleTracking(sessionID)
   }
 
-  private idleTtlFor(s: BridgeSession): number {
-    if (s.isSubagent === true) return this.subagentIdleTtlMs
-    if (s.procUsedForTurn !== true) return this.warmedIdleTtlMs
-    return this.mainIdleTtlMs
-  }
-
-  private isIdleEvictable(
-    v: BridgeSession | undefined,
-    allowWedgedSettling = false,
-  ): v is BridgeSession {
-    return Boolean(
-      !this.disposed &&
-        v &&
-        v.proc &&
-        !v.proc.isClosed &&
-        !v.activeTurn &&
-        !v.startLock &&
-        !v.resetLock &&
-        !(v.foregroundCount && v.foregroundCount > 0) &&
-        (allowWedgedSettling || !v.settlingPrompt),
-    )
-  }
-
-  /**
-   * Soft-evicts ONLY the in-memory `agy acp` process for an idle session,
-   * preserving `acpSessionId` and persisted storage so the next turn resumes
-   * seamlessly via `session/resume`. Clears `lastModelId` / `lastModeApplied` /
-   * `acpToolsSignature` so the replacement proc re-applies model & mode.
-   */
-  async evictIdleProc(
+  evictIdleProc(
     sessionID: string,
     opts?: { readonly allowWedgedSettling?: boolean },
   ): Promise<boolean> {
-    const s = this.sessions.get(sessionID)
-    if (!this.isIdleEvictable(s, opts?.allowWedgedSettling === true)) {
-      return false
-    }
-    this.clearIdleTracking(sessionID)
-    const proc = s.proc
-    if (!proc) return false
-    this.intentionallyDisposed.add(proc)
-    this.activeProcs.delete(proc)
-    if (s.proc === proc) {
-      s.proc = undefined
-      s.procCwd = undefined
-      s.procUsedForTurn = undefined
-      s.lastModelId = undefined
-      s.lastModeApplied = undefined
-      s.acpToolsSignature = undefined
-      // Reclaim per-session tool-schema & dynamic-resource heap buffers while
-      // idle (`updateContextSnapshot` re-hydrates fresh before the next turn).
-      if (s.contextSnapshot) {
-        s.lastRelayedToolCount = s.contextSnapshot.mcpDescriptors.length
-        s.contextSnapshot = undefined
-      }
-      s.promotedMessageIds?.clear()
-      if (opts?.allowWedgedSettling) {
-        s.settlingPrompt = undefined
-      }
-    }
-    this.notifyChanged(sessionID)
-    if (!proc.isClosed) {
-      try {
-        await proc.dispose()
-      } catch {}
-    }
-    this.pruneColdSessions()
-    return true
+    return this.workerPool.evictIdleProc(sessionID, opts)
   }
 
-  private pickIdleVictim(excludeSessionID: string, attempted: ReadonlySet<string>): string | undefined {
-    const eligible = (id: string, pred?: (v: BridgeSession) => boolean): boolean => {
-      if (attempted.has(id)) return false
-      if (this.maxIdleSessions > 0 && id === excludeSessionID) return false
-      const v = this.sessions.get(id)
-      return this.isIdleEvictable(v) && (pred ? pred(v) : true)
-    }
-    return (
-      this.idleSessions.find((id) => eligible(id, (v) => v.procUsedForTurn !== true)) ??
-      this.idleSessions.find((id) => eligible(id, (v) => v.isSubagent === true)) ??
-      this.idleSessions.find((id) => eligible(id))
-    )
-  }
-
-  private async markSessionIdle(
+  private markSessionIdle(
     sessionID: string,
     opts?: { readonly warmedOnly?: boolean },
   ): Promise<void> {
-    if (this.disposed) return
-    const s = this.sessions.get(sessionID)
-    // Only genuinely idle connected sessions enter the pool: an in-flight start,
-    // a reset, a live turn, a foreground reservation, or a dead proc skips.
-    if (
-      !s ||
-      (s.foregroundCount ?? 0) > 0 ||
-      !s.proc ||
-      s.proc.isClosed ||
-      s.activeTurn ||
-      s.startLock ||
-      s.resetLock ||
-      !s.acpSessionId
-    ) {
-      return
-    }
-    if (opts?.warmedOnly && s.procUsedForTurn !== true) {
-      s.procUsedForTurn = false
-      this.untrackWarmedIdle(sessionID)
-      this.warmedIdleSessions.push(sessionID)
-    }
-    this.untrackIdle(sessionID)
-    this.idleSessions.push(sessionID)
-
-    this.clearIdleTimer(s)
-    const ttlMs = this.idleTtlFor(s)
-    if (ttlMs > 0) {
-      const timer = setTimeout(() => {
-        if (s.idleTimer === timer) s.idleTimer = undefined
-        void this.evictIdleProc(sessionID, { allowWedgedSettling: true })
-      }, ttlMs)
-      timer.unref?.()
-      s.idleTimer = timer
-    }
-
-    const attemptedWarmed = new Set<string>()
-    while (this.warmedIdleSessions.length > MAX_IDLE_WARMED_SESSIONS) {
-      const victimID = this.warmedIdleSessions.find((id) => {
-        if (attemptedWarmed.has(id)) return false
-        const v = this.sessions.get(id)
-        return this.isIdleEvictable(v)
-      })
-      if (!victimID) break
-      attemptedWarmed.add(victimID)
-      await this.evictIdleProc(victimID)
-    }
-
-    const attemptedIdle = new Set<string>()
-    while (this.idleSessions.length > this.maxIdleSessions) {
-      const victimID = this.pickIdleVictim(sessionID, attemptedIdle)
-      if (!victimID) break
-      attemptedIdle.add(victimID)
-      await this.evictIdleProc(victimID)
-    }
-  }
-
-  private untrackWarmedIdle(sessionID: string): void {
-    const idx = this.warmedIdleSessions.indexOf(sessionID)
-    if (idx !== -1) this.warmedIdleSessions.splice(idx, 1)
+    return this.workerPool.markSessionIdle(sessionID, opts)
   }
 
   getModelContextLimit(modelID: string): number {
@@ -1617,13 +1375,12 @@ export class SessionBridgeManager {
         if (s.proc) {
           const proc = s.proc
           const acpSid = s.acpSessionId
-          this.intentionallyDisposed.add(proc)
+          this.workerPool.markIntentionalDispose(proc)
           s.proc = undefined
           s.procCwd = undefined
           s.acpSessionId = undefined
           if (acpSid) await proc.closeSession(acpSid)
           await proc.dispose()
-          this.activeProcs.delete(proc)
         }
         s.acpSessionId = undefined
         s.acpToolsSignature = undefined
@@ -1730,13 +1487,12 @@ export class SessionBridgeManager {
           if (hung) {
             const wedged = s.proc
             if (wedged && !wedged.isClosed) {
-              this.intentionallyDisposed.add(wedged)
-              this.activeProcs.delete(wedged)
+              this.workerPool.markIntentionalDispose(wedged)
               try {
                 await wedged.dispose()
               } catch {}
             } else if (wedged) {
-              this.activeProcs.delete(wedged)
+              this.workerPool.unregisterProc(wedged)
             }
             s.proc = undefined
             s.procCwd = undefined
@@ -1861,27 +1617,10 @@ export class SessionBridgeManager {
     this.disposed = true
     this.auxiliaryRunner.dispose()
     this.healthStore.abortDiscovery()
-    this.clearWarmSpareTimer()
-    // Let an in-flight spare warm settle, then dispose it so zero orphan procs leak.
-    const warmLock = this.warmSpareLock
-    if (warmLock) {
-      try {
-        await warmLock
-      } catch {}
-    }
-    this.clearWarmSpareTimer()
-    const spare = this.warmSpare
-    if (spare) {
-      this.warmSpare = undefined
-      this.intentionallyDisposed.add(spare.proc)
-      this.activeProcs.delete(spare.proc)
-      try {
-        await spare.proc.dispose()
-      } catch {}
-    }
+    await this.workerPool.disposeWarmSpare()
     const snapshot = [...this.sessions.values()]
     for (const s of snapshot) {
-      this.clearIdleTimer(s)
+      this.workerPool.clearIdleTimer(s)
       s.titleSeq = (s.titleSeq ?? 0) + 1
       if (s.activeTurn) {
         this.finishTurnCleanStop(
@@ -1898,7 +1637,7 @@ export class SessionBridgeManager {
       if (s.proc) {
         const proc = s.proc
         const acpSid = s.acpSessionId
-        this.intentionallyDisposed.add(proc)
+        this.workerPool.markIntentionalDispose(proc)
         s.proc = undefined
         s.procCwd = undefined
         s.acpSessionId = undefined
@@ -1907,7 +1646,6 @@ export class SessionBridgeManager {
             proc.notifyCancel(acpSid)
           } catch {}
         }
-        this.activeProcs.delete(proc)
         disposeJobs.push(
           (async () => {
             try {
@@ -1918,19 +1656,8 @@ export class SessionBridgeManager {
       }
     }
     await Promise.allSettled(disposeJobs)
-    const remaining = [...this.activeProcs]
-    await Promise.allSettled(
-      remaining.map(async (proc) => {
-        this.intentionallyDisposed.add(proc)
-        try {
-          await proc.dispose()
-        } catch {}
-      }),
-    )
-    this.activeProcs.clear()
+    await this.workerPool.disposeRemainingProcs()
     this.sessions.clear()
-    this.idleSessions.length = 0
-    this.warmedIdleSessions.length = 0
     try {
       await this.mcpRelay.stop()
     } catch {}
@@ -2071,8 +1798,7 @@ export class SessionBridgeManager {
       if (s.proc && s.procCwd && s.procCwd !== s.cwd) {
         const oldProc = s.proc
         const oldSid = s.acpSessionId
-        this.intentionallyDisposed.add(oldProc)
-        this.activeProcs.delete(oldProc)
+        this.workerPool.markIntentionalDispose(oldProc)
         s.proc = undefined
         s.procCwd = undefined
         s.acpSessionId = undefined
@@ -2129,30 +1855,38 @@ export class SessionBridgeManager {
       let proc: AcpProcess
       let claimedSpare = false
       let reusedLiveProc = false
-      const spare = this.warmSpare
       if (s.proc && !s.proc.isClosed) {
         proc = s.proc
         reusedLiveProc = true
-      } else if (spare && !spare.proc.isClosed && spare.cwd === s.cwd && !spare.holder.owner) {
-        this.clearWarmSpareTimer()
-        this.warmSpare = undefined
-        spare.holder.owner = s
-        proc = spare.proc
-        claimedSpare = true
       } else {
-        proc = this.createProcFn({
-          cwd: s.cwd,
-          dangerouslySkipPermissions: false,
-          promptInactivityTimeoutMs: this.promptInactivityTimeoutMs,
-          onUpdate: (_sid, update) => this.handleAcpUpdate(s, update),
-          onPermissionRequest: (params) => this.handlePermissionRequest(s, params),
-          onElicitationCreate: (params) => this.handleElicitationCreate(s, params),
-          onExit: (code, signal, tail) => {
-            this.handleProcExit(s, proc, code, signal, tail, disposedByBridge)
-          },
-        })
+        const claimed = await this.workerPool.claimWarmSpare(
+          s,
+          s.cwd,
+          () =>
+            !this.disposed &&
+            s.startGeneration === startGeneration &&
+            s.codeModeEnabled === startCodeMode,
+        )
+        if (this.disposed) throw new PluginDisposedError()
+        throwIfStale()
+        if (claimed) {
+          proc = claimed
+          claimedSpare = true
+        } else {
+          proc = this.createProcFn({
+            cwd: s.cwd,
+            dangerouslySkipPermissions: false,
+            promptInactivityTimeoutMs: this.promptInactivityTimeoutMs,
+            onUpdate: (_sid, update) => this.handleAcpUpdate(s, update),
+            onPermissionRequest: (params) => this.handlePermissionRequest(s, params),
+            onElicitationCreate: (params) => this.handleElicitationCreate(s, params),
+            onExit: (code, signal, tail) => {
+              this.handleProcExit(s, proc, code, signal, tail, disposedByBridge)
+            },
+          })
+        }
       }
-      this.activeProcs.add(proc)
+      this.workerPool.registerProc(proc)
 
       try {
         if (!claimedSpare && !reusedLiveProc) {
@@ -2242,7 +1976,7 @@ export class SessionBridgeManager {
           // depth — the join loop above normally prevents this): dispose our
           // just-created proc and adopt the winner instead of orphaning it.
           disposedByBridge = true
-          this.activeProcs.delete(proc)
+          this.workerPool.markIntentionalDispose(proc)
           await proc.dispose()
           adoption.winner = { proc: s.proc, acpSessionId: s.acpSessionId }
           return
@@ -2274,8 +2008,7 @@ export class SessionBridgeManager {
         if (this.disposed) throw new PluginDisposedError()
       } catch (err) {
         disposedByBridge = true
-        this.activeProcs.delete(proc)
-        this.intentionallyDisposed.add(proc)
+        this.workerPool.markIntentionalDispose(proc)
         if (s.proc === proc) {
           s.proc = undefined
           s.procCwd = undefined
@@ -2327,12 +2060,12 @@ export class SessionBridgeManager {
     tail: string,
     disposedByBridge = false,
   ): void {
-    this.activeProcs.delete(proc)
+    this.workerPool.unregisterProc(proc)
     this.clearIdleTracking(s.sessionID)
     if (
       disposedByBridge ||
       this.disposed ||
-      this.intentionallyDisposed.has(proc) ||
+      this.workerPool.isIntentionallyDisposed(proc) ||
       (s.proc && s.proc !== proc)
     ) {
       return
@@ -2580,8 +2313,7 @@ export class SessionBridgeManager {
           // Dispose the wedged `agy acp` process while keeping `acpSessionId`
           // and persisted storage intact so the user's next turn resumes cleanly
           // on a fresh worker process.
-          this.intentionallyDisposed.add(proc)
-          this.activeProcs.delete(proc)
+          this.workerPool.markIntentionalDispose(proc)
           if (s.proc === proc) {
             s.proc = undefined
             s.procCwd = undefined
@@ -3135,8 +2867,7 @@ export class SessionBridgeManager {
           s.lastModeApplied = undefined
           s.settlingPrompt = undefined
           if (proc) {
-            this.intentionallyDisposed.add(proc)
-            this.activeProcs.delete(proc)
+            this.workerPool.markIntentionalDispose(proc)
             if (!proc.isClosed) {
               if (sid) proc.notifyCancel(sid)
               proc.killImmediate()
@@ -3532,8 +3263,7 @@ export class SessionBridgeManager {
       const rec = this.healthStore.tripCircuitBreaker(errorMessage, "global")
       s.lastError = rec.reason
       void this.runStorageRemove(s.sessionID)
-      this.intentionallyDisposed.add(proc)
-      this.activeProcs.delete(proc)
+      this.workerPool.markIntentionalDispose(proc)
       if (s.proc === proc) {
         s.proc = undefined
         s.procCwd = undefined
@@ -3799,8 +3529,7 @@ export class SessionBridgeManager {
               s.startGeneration === settlingGeneration &&
               s.settlingPrompt === settling
             ) {
-              bridge.intentionallyDisposed.add(settlingProc)
-              bridge.activeProcs.delete(settlingProc)
+              bridge.workerPool.markIntentionalDispose(settlingProc)
               s.proc = undefined
               s.procCwd = undefined
               s.acpSessionId = undefined

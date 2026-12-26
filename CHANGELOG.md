@@ -2,6 +2,12 @@
 
 All notable changes to `openchamber-antigravity-acp` are documented in this file.
 
+## [1.4.0] - 2026-12-27
+
+### Worker Pool Deep Module & Draft First-Turn Latency
+- **`AcpWorkerPool` Deep-Module Extraction (`src/worker-pool.ts`, `src/session-bridge.ts`)**: Isolated `agy acp` worker registry, intentional-disposal tracking, mode-agnostic `WarmSpare` lifecycle, tiered idle TTLs (`30m` main / `5m` subagent / `5m` warmed / `2m` spare), 3-tier global LRU idle eviction (`warmed-never-used -> subagent -> oldest main`), and `evictIdleProc` `contextSnapshot` heap reclamation out of `src/session-bridge.ts` (-271 net lines).
+- **In-Flight `warmSpareLock` Handshake Reuse (`AcpWorkerPool.claimWarmSpare`)**: When a draft composer calls `warmSession("")` and the user submits their first prompt while the spare's `initialize()` + `authenticate()` handshake is still in flight, `claimWarmSpare` now joins `warmSpareLock` (guarded by `canClaim` generation/mode checks) instead of spawning a second `agy acp` language server queued behind serialized OAuth, eliminating duplicate cold-start latency and wasted worker memory.
+
 ## [1.3.0] - 2026-12-27
 
 ### Desktop GUI, Work Status & Observability Parity
