@@ -12,6 +12,31 @@ export const UNSAFE_INTERNAL_SIGNATURE = /\bsession_move\b|tools\.opencode\./i
 export const API_ERROR_ABORT_PATTERN =
   /API error \(attempt \d+\)|RESOURCE_EXHAUSTED|Individual quota reached|\(code 429\)|\(code 403\)|PERMISSION_DENIED/i
 
+/**
+ * Matches only `agy acp`'s own retry/error banner lines inside streamed
+ * `agent_message_chunk` output (e.g. `⚠️ API error (attempt 1): ...`), so
+ * normal assistant prose or compaction summaries quoting error constants like
+ * `RESOURCE_EXHAUSTED` or `(code 429)` never falsely abort turns or trip
+ * cooldowns.
+ */
+export const STREAMED_API_ERROR_PATTERN = /^\s*(?:⚠\uFE0F?[ \t]*)?API error \(attempt \d+\):[^\r\n]*/im
+
+export function extractStreamedApiErrorBanner(text: string): string | undefined {
+  const m = STREAMED_API_ERROR_PATTERN.exec(text)
+  return m ? m[0].trim() : undefined
+}
+
+export const ACP_COMMAND_NOTICE_PREFIX = "[Antigravity ACP]"
+
+export function isAcpCommandNoticeMessage(msg: any): boolean {
+  if (!msg || msg.role !== "user" || !Array.isArray(msg.content)) return false
+  const texts = msg.content
+    .filter((p: any) => p?.type === "text" && typeof p.text === "string")
+    .map((p: any) => p.text.trim())
+    .filter(Boolean)
+  return texts.length > 0 && texts.every((t: string) => t.startsWith(ACP_COMMAND_NOTICE_PREFIX))
+}
+
 const ALLOWED_INSTRUCTION_KEYS = new Set([
   "core/instructions",
   "core/skill-guidance",
@@ -598,7 +623,8 @@ export function buildThinAcpPromptBlocks(
     return [{ type: "text", text: "Continue." }]
   }
   const { trailingUsers } = splitTrailingUserMessages(nonSystem)
-  const { kept } = filterTrailingUsersBySteerDedup(trailingUsers, options)
+  const filteredTrailing = trailingUsers.filter((msg) => !isAcpCommandNoticeMessage(msg))
+  const { kept } = filterTrailingUsersBySteerDedup(filteredTrailing, options)
   const hasNonCompactionUser = kept.some((msg) => !isCompactionCheckpointMessage(msg))
   const blocks: AcpContentBlock[] = []
   for (const msg of kept) {
@@ -680,12 +706,13 @@ export function buildAuxiliaryPromptBlocks(
   }
 
   for (const msg of transcriptMsgs) {
-    if (isLocalStatusMessage(msg as any)) continue
+    if (isLocalStatusMessage(msg as any) || isAcpCommandNoticeMessage(msg)) continue
     const formatted = formatMessageForCatchUp(msg)
     if (formatted) conversationLines.push(formatted)
   }
 
   for (const userMsg of finalUserMsgs) {
+    if (isAcpCommandNoticeMessage(userMsg)) continue
     appendUserMessageBlocks(userMsg, trailingUserBlocks)
   }
 
@@ -870,9 +897,9 @@ export function buildTextOnlyHandoffPromptBlocks(
   const lines: string[] = []
   for (const msg of priorMsgs) {
     if (msg.role !== "user" && msg.role !== "assistant") continue
-    // Local plugin status/cooldown notices are harness output, not conversation
-    // history — never send them upstream as `[Historical assistant]` lines.
-    if (isLocalStatusMessage(msg as any)) continue
+    // Local plugin status/cooldown notices and zero-token `/agy-*` command
+    // output are harness UI notices, not conversation history.
+    if (isLocalStatusMessage(msg as any) || isAcpCommandNoticeMessage(msg)) continue
     const text = extractHistoryText(msg)
     if (!text) continue
     lines.push(msg.role === "user" ? `[Historical user]: ${text}` : `[Historical assistant]: ${text}`)
@@ -906,7 +933,10 @@ export function buildTextOnlyHandoffPromptBlocks(
     })
   }
 
-  const { kept } = filterTrailingUsersBySteerDedup(trailingUsers, options)
+  const { kept } = filterTrailingUsersBySteerDedup(
+    trailingUsers.filter((m) => !isAcpCommandNoticeMessage(m)),
+    options,
+  )
   for (const msg of kept) {
     appendUserMessageBlocks(msg, blocks)
   }
@@ -1224,7 +1254,7 @@ export function isSyntheticRestartAfterError(prompt: LanguageModelV3Prompt): boo
       .join("\n")
     return (
       assistantText.includes("Antigravity ACP halted") ||
-      API_ERROR_ABORT_PATTERN.test(assistantText)
+      extractStreamedApiErrorBanner(assistantText) !== undefined
     )
   }
 
@@ -1251,7 +1281,7 @@ export function computePromptPrefixFingerprint(
     lastUserIdx--
   }
   const rawPrefix = lastUserIdx > 0 ? nonSystem.slice(0, lastUserIdx) : []
-  const prefix = rawPrefix.filter((m) => !isLocalStatusMessage(m))
+  const prefix = rawPrefix.filter((m) => !isLocalStatusMessage(m) && !isAcpCommandNoticeMessage(m))
 
   let acpAssistantCount = 0
   const lines: string[] = []

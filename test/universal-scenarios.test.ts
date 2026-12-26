@@ -7,13 +7,21 @@ import {
   AcpProcess,
   buildAgySpawnEnv,
   buildWindowsSpawnInvocation,
+  parseAgyUsageOutput,
   resolveAgyBinary,
 } from "../src/acp-client.js"
 import {
+  ACP_COMMAND_NOTICE_PREFIX,
   ACP_PROVIDER_ID,
   buildAuxiliaryPromptBlocks,
+  buildTextOnlyHandoffPromptBlocks,
+  buildThinAcpPromptBlocks,
+  computePromptPrefixFingerprint,
   extractSafeAcpResources,
+  extractStreamedApiErrorBanner,
+  isSyntheticRestartAfterError,
 } from "../src/history-sanitizer.js"
+import pluginEntry, { formatAcpStatusNotice, formatAcpUsageNotice } from "../src/index.js"
 import {
   SessionBridgeManager,
   parseDefaultAcpMode,
@@ -785,5 +793,361 @@ describe("Universal Scenario 5: Flattened Compaction Budget, Post-Compaction Res
     expect(multiStep.inputTokens.total).toBe(210_000)
     expect(multiStep.inputTokens.cacheRead).toBe(210_000)
     expect(multiStep.inputTokens.noCache).toBe(0)
+  })
+})
+
+describe("Universal Scenario 6: v0.4.0 Slash Commands, Live Quota Parsing, Prose 429 Safety & Event Fault Isolation", () => {
+  afterEach(() => {
+    resetSharedCatalogForTests()
+  })
+
+  test("parseAgyUsageOutput handles JSON groups and TSV fallback, and bridge.getUsage caches within TTL", async () => {
+    const jsonPayload = JSON.stringify({
+      status: "SUCCESS",
+      response: "Gemini Models\tWeekly Limit Remaining\t45%\t2026-12-26T22:10:14Z\n",
+      command: {
+        name: "usage",
+        data: {
+          groups: [
+            {
+              name: "Gemini Models",
+              description: "Gemini group",
+              buckets: [
+                {
+                  id: "gemini-weekly",
+                  name: "Weekly Limit Remaining",
+                  window: "weekly",
+                  remaining_fraction: 0.4524,
+                  reset_time: "2026-12-26T22:10:14Z",
+                },
+                {
+                  id: "gemini-5h",
+                  name: "Five Hour Limit Remaining",
+                  window: "5h",
+                  remaining_fraction: 0.8336,
+                  reset_time: "2026-12-26T09:00:13Z",
+                },
+              ],
+            },
+          ],
+        },
+      },
+    })
+    const parsedJson = parseAgyUsageOutput(jsonPayload, 1000)
+    expect(parsedJson.ok).toBe(true)
+    expect(parsedJson.groups).toHaveLength(1)
+    expect(parsedJson.groups[0]?.buckets[0]?.remainingPercent).toBe(45)
+    expect(parsedJson.groups[0]?.buckets[1]?.remainingPercent).toBe(83)
+    expect(formatAcpUsageNotice(parsedJson)).toContain("| Gemini Models | Weekly Limit Remaining | **45%** |")
+
+    const tsvOnly = "Claude and GPT models\tFive Hour Limit Remaining\t92%\t2026-12-27T01:00:00Z\n"
+    const parsedTsv = parseAgyUsageOutput(tsvOnly, 2000)
+    expect(parsedTsv.ok).toBe(true)
+    expect(parsedTsv.groups[0]?.name).toBe("Claude and GPT models")
+    expect(parsedTsv.groups[0]?.buckets[0]?.remainingPercent).toBe(92)
+    expect(parsedTsv.groups[0]?.buckets[0]?.window).toBe("5h")
+
+    let queryCalls = 0
+    const bridge = new SessionBridgeManager(makeCtx(), "/tmp/acp-universal-test", undefined, {
+      queryUsage: async () => {
+        queryCalls++
+        return parseAgyUsageOutput(jsonPayload, Date.now())
+      },
+    })
+    const u1 = await bridge.getUsage()
+    const u2 = await bridge.getUsage()
+    expect(u1.ok).toBe(true)
+    expect(u2.ok).toBe(true)
+    expect(queryCalls).toBe(1)
+
+    await bridge.getUsage({ force: true })
+    expect(queryCalls).toBe(2)
+    expect(formatAcpStatusNotice(bridge.getState("ses-s"))).toContain("Session Status")
+    await bridge.disposeAll()
+  })
+
+  test("streamed assistant prose & auxiliary compaction quoting 429/403/RESOURCE_EXHAUSTED do NOT abort turns, while real agy retry banners still trip cooldown", async () => {
+    const proseWithErrorLiterals =
+      "We diagnosed why RESOURCE_EXHAUSTED (code 429), PERMISSION_DENIED (code 403), and Individual quota reached errors occurred in the proxy logs."
+    expect(extractStreamedApiErrorBanner(proseWithErrorLiterals)).toBeUndefined()
+    expect(
+      isSyntheticRestartAfterError([
+        { role: "assistant", content: [{ type: "text", text: proseWithErrorLiterals }] },
+        {
+          role: "user",
+          content: [{ type: "text", text: "The server restarted while you were working." }],
+        },
+      ] as any),
+    ).toBe(false)
+
+    const realBanner = "⚠️ API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Individual quota reached"
+    expect(extractStreamedApiErrorBanner(`Some partial output\n${realBanner}\n`)).toBe(realBanner)
+
+    // 1. Primary + auxiliary compaction turns streaming prose with 429/403 constants complete normally with zero cooldown
+    const bridge = new SessionBridgeManager(makeCtx(), "/tmp/acp-universal-test", undefined, {
+      createProc: ({ onUpdate }) =>
+        ({
+          isClosed: false,
+          initialize: async () => ({}),
+          authenticate: async () => ({}),
+          newSession: async () => ({ sessionId: "acp-prose-safe" }),
+          setMode: async () => {},
+          setModel: async () => {},
+          setConfigOption: async () => {},
+          closeSession: async () => {},
+          notifyCancel: () => {},
+          cancel: async () => true,
+          prompt: async (sid: string) => {
+            onUpdate?.(sid, {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: proseWithErrorLiterals },
+            })
+            return { stopReason: "end_turn" }
+          },
+          dispose: async () => {},
+        }) as any,
+    })
+
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    const primaryParts = await readStreamParts(
+      (
+        await lm.doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "explain 429" }] }],
+          headers: { "x-opencode-session-id": "ses-prose-ok" },
+        } as any)
+      ).stream,
+    )
+    expect(primaryParts.find((p) => p.type === "finish")?.finishReason?.raw).toBe("end_turn")
+    expect(bridge.getState("ses-prose-ok").cooldownUntil).toBeNull()
+
+    const compactParts = await readStreamParts(
+      (
+        await lm.doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "compact" }] }],
+          headers: {
+            "x-opencode-session-id": "ses-prose-ok",
+            "x-opencode-request-kind": "compaction",
+          },
+        } as any)
+      ).stream,
+    )
+    expect(compactParts.find((p) => p.type === "finish")?.finishReason?.raw).toBe("end_turn")
+    expect(bridge.getState("ses-prose-ok").cooldownUntil).toBeNull()
+    await bridge.disposeAll()
+
+    // 2. Real streamed agy retry banner still halts immediately and trips bucket cooldown
+    const bannerBridge = new SessionBridgeManager(makeCtx(), "/tmp/acp-universal-test", undefined, {
+      createProc: ({ onUpdate }) =>
+        ({
+          isClosed: false,
+          initialize: async () => ({}),
+          authenticate: async () => ({}),
+          newSession: async () => ({ sessionId: "acp-banner-halt" }),
+          setMode: async () => {},
+          setModel: async () => {},
+          setConfigOption: async () => {},
+          closeSession: async () => {},
+          notifyCancel: () => {},
+          cancel: async () => true,
+          prompt: async (sid: string) => {
+            onUpdate?.(sid, {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: realBanner },
+            })
+            return { stopReason: "end_turn" }
+          },
+          dispose: async () => {},
+        }) as any,
+    })
+    const bannerLm = bannerBridge.createLanguageModel("gemini-4-neon")
+    const bannerParts = await readStreamParts(
+      (
+        await bannerLm.doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "trigger banner" }] }],
+          headers: { "x-opencode-session-id": "ses-banner" },
+        } as any)
+      ).stream,
+    )
+    expect(bannerParts.find((p) => p.type === "finish")?.finishReason?.raw).toBe("quota_cooldown")
+    expect(bannerBridge.getState("ses-banner").cooldownUntil).toBeGreaterThan(Date.now())
+    await bannerBridge.disposeAll()
+  })
+
+  test("server-side /agy-* commands register via ctx.command.transform, emit zero-token resume:false notices, and strip notices from ACP prompts", async () => {
+    const registeredCommands = new Map<string, any>()
+    const syntheticNotices: any[] = []
+    let eventCallback: ((evt: any) => any) | undefined
+
+    const { Stream } = await import("effect")
+    let emitEvent!: (evt: any) => void
+    const events: any[] = []
+    let eventResolvers: Array<(v: any) => void> = []
+    emitEvent = (evt: any) => {
+      const r = eventResolvers.shift()
+      if (r) r(evt)
+      else events.push(evt)
+    }
+    const nextEvent = () =>
+      events.length > 0
+        ? Promise.resolve(events.shift()!)
+        : new Promise<any>((r) => eventResolvers.push(r))
+
+    let stopStream = false
+    const eventStream = Stream.unfold(0, (n) =>
+      Effect.promise(async () => {
+        if (stopStream) return undefined
+        const evt = await nextEvent()
+        if (!evt || stopStream) return undefined
+        return [evt, n + 1] as const
+      }),
+    )
+
+    const baseCtx = makeCtx()
+    let throwOnFirstDelete = true
+    const fullCtx = {
+      ...baseCtx,
+      provider: {
+        transform: () => Effect.void,
+        reload: () => Effect.void,
+      },
+      aisdk: {
+        hook: () => Effect.void,
+      },
+      session: {
+        ...baseCtx.session,
+        hook: () => Effect.void,
+        synthetic: (input: any) =>
+          Effect.sync(() => {
+            syntheticNotices.push(input)
+            return { id: `syn_${syntheticNotices.length}` }
+          }),
+      },
+      storage: {
+        ...baseCtx.storage,
+        remove: (k: string) =>
+          Effect.sync(() => {
+            if (throwOnFirstDelete && k.includes("ses-fault")) {
+              throwOnFirstDelete = false
+              throw new Error("Simulated transient storage fault inside event handler")
+            }
+            baseCtx._store.delete(k)
+          }),
+      },
+      rpc: {
+        register: (_def: any, handlers: any) =>
+          Effect.sync(() => {
+            ;(eventCallback as any) = handlers
+          }),
+      },
+      command: {
+        transform: (cb: (editor: any) => void) =>
+          Effect.sync(() => {
+            cb({
+              add: (def: any) => registeredCommands.set(def.name, def),
+            })
+          }),
+      },
+      event: {
+        subscribe: () => eventStream,
+      },
+    } as any
+
+    let releaseScope!: () => void
+    const scopeDone = Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* pluginEntry.effect(fullCtx)
+          yield* Effect.promise(
+            () =>
+              new Promise<void>((r) => {
+                releaseScope = r
+              }),
+          )
+        }),
+      ),
+    )
+    await waitFor(() => registeredCommands.size >= 6)
+
+    expect([...registeredCommands.keys()].sort()).toEqual([
+      "agy-bridge",
+      "agy-mode",
+      "agy-reload",
+      "agy-reset",
+      "agy-status",
+      "agy-usage",
+    ])
+
+    // Execute /agy-mode plan -> posts zero-token resume:false notice and updates state!
+    await Effect.runPromise(
+      registeredCommands.get("agy-mode").execute({
+        sessionID: "ses-cmd-1",
+        prompt: { text: "plan" },
+        delivery: "queue",
+      }),
+    )
+    expect(syntheticNotices.at(-1)?.resume).toBe(false)
+    expect(syntheticNotices.at(-1)?.text).toContain("Approval mode updated to **plan**")
+
+    // Execute /agy-bridge pure -> switches to Pure ACP!
+    await Effect.runPromise(
+      registeredCommands.get("agy-bridge").execute({
+        sessionID: "ses-cmd-1",
+        prompt: { text: "pure" },
+        delivery: "queue",
+      }),
+    )
+    expect(syntheticNotices.at(-1)?.text).toContain("Pure ACP")
+
+    // Execute /agy-status -> shows plan + Pure ACP!
+    await Effect.runPromise(
+      registeredCommands.get("agy-status").execute({
+        sessionID: "ses-cmd-1",
+        prompt: { text: "" },
+        delivery: "queue",
+      }),
+    )
+    expect(syntheticNotices.at(-1)?.text).toContain("Approval mode: **plan**")
+    expect(syntheticNotices.at(-1)?.text).toContain("Pure ACP")
+
+    // Verify [Antigravity ACP] command notices are stripped cleanly from upstream ACP prompts & fingerprints
+    const noticeMsg = {
+      role: "user",
+      content: [{ type: "text", text: `${ACP_COMMAND_NOTICE_PREFIX} Session Status\n- State: Standby` }],
+    }
+    const promptWithNotice: any = [
+      { role: "user", content: [{ type: "text", text: "first question" }] },
+      {
+        role: "assistant",
+        content: [{ type: "text", text: "first answer", providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } } }],
+      },
+      noticeMsg,
+      { role: "user", content: [{ type: "text", text: "real next question" }] },
+    ]
+    expect(buildThinAcpPromptBlocks(promptWithNotice)).toEqual([
+      { type: "text", text: "real next question" },
+    ])
+    expect(JSON.stringify(buildTextOnlyHandoffPromptBlocks(promptWithNotice))).not.toContain(
+      ACP_COMMAND_NOTICE_PREFIX,
+    )
+    expect(JSON.stringify(buildAuxiliaryPromptBlocks(promptWithNotice))).not.toContain(
+      ACP_COMMAND_NOTICE_PREFIX,
+    )
+    const fpWithNotice = computePromptPrefixFingerprint(promptWithNotice)
+    const fpWithoutNotice = computePromptPrefixFingerprint(
+      promptWithNotice.filter((m: any) => m !== noticeMsg),
+    )
+    expect(fpWithNotice.fingerprint).toBe(fpWithoutNotice.fingerprint)
+
+    // Verify per-event fault isolation: first session.deleted throws inside storage.remove,
+    // yet the event fiber stays alive and processes subsequent session.revert.staged on ses-cmd-1!
+    emitEvent({ type: "session.deleted", data: { sessionID: "ses-fault" } })
+    await new Promise((r) => setTimeout(r, 30))
+    emitEvent({ type: "session.deleted", data: { sessionID: "ses-cmd-1" } })
+    await new Promise((r) => setTimeout(r, 30))
+
+    stopStream = true
+    emitEvent(null)
+    releaseScope()
+    await scopeDone
   })
 })

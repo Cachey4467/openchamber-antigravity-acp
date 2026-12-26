@@ -15,6 +15,7 @@ import {
   buildModelCatalog,
   buildWindowsSpawnInvocation,
   discoverAcpModels,
+  queryAgyQuotaUsage,
   resolveAcpModelTarget,
   resolveAgyBinary,
   type AcpContentBlock,
@@ -34,6 +35,7 @@ import {
   buildTextOnlyHandoffPromptBlocks,
   buildThinAcpPromptBlocks,
   computePromptPrefixFingerprint,
+  extractStreamedApiErrorBanner,
   extractToolResultsFromPrompt,
   extractUserBlocksAfterToolResults,
   hasCompactionMarker,
@@ -62,6 +64,7 @@ import {
   parseSudoSecretCommand,
   type ParsedSudoSecretCommand,
 } from "./sudo-secret.js"
+import type { AcpQuotaUsage } from "./rpc.js"
 
 export type AcpMode = "auto" | "accept-edits" | "default" | "plan"
 
@@ -928,6 +931,9 @@ export class SessionBridgeManager {
   private onCatalogChanged?: () => void
   private discoverModelsFn: (cwd: string, signal?: AbortSignal) => Promise<readonly AcpDiscoveredModel[]>
   private discoveryAbort?: AbortController
+  private queryUsageFn: () => Promise<AcpQuotaUsage>
+  private cachedUsage?: AcpQuotaUsage
+  private inFlightUsage?: Promise<AcpQuotaUsage>
   private createProcFn: (options: AcpProcessOptions) => AcpProcess
   private readonly titleTranslator: DynamicTitleTranslator
   private readonly cleanConversationsFn: (ids: readonly string[]) => Promise<void> | void
@@ -968,6 +974,7 @@ export class SessionBridgeManager {
     options?: {
       readonly onCatalogChanged?: () => void
       readonly discoverModels?: (cwd: string) => Promise<readonly AcpDiscoveredModel[]>
+      readonly queryUsage?: () => Promise<AcpQuotaUsage>
       /** Injectable proc factory for tests; defaults to real `AcpProcess`. */
       readonly createProc?: (options: AcpProcessOptions) => AcpProcess
       readonly titleTranslator?: DynamicTitleTranslator
@@ -988,6 +995,7 @@ export class SessionBridgeManager {
     this.onCatalogChanged = options?.onCatalogChanged
     this.discoverModelsFn =
       options?.discoverModels ?? ((cwd, signal) => discoverAcpModels(cwd, { signal }))
+    this.queryUsageFn = options?.queryUsage ?? (() => queryAgyQuotaUsage())
     this.createProcFn = options?.createProc ?? ((opts) => new AcpProcess(opts))
     this.titleTranslator = options?.titleTranslator ?? new DynamicTitleTranslator(ctx, options?.titleOptions)
     const pluginOpts = (ctx as any)?.options
@@ -1134,6 +1142,29 @@ export class SessionBridgeManager {
 
   getModels(): readonly AcpDiscoveredModel[] {
     return this.catalog
+  }
+
+  async getUsage(options?: { readonly force?: boolean }): Promise<AcpQuotaUsage> {
+    if (
+      !options?.force &&
+      this.cachedUsage &&
+      this.cachedUsage.ok &&
+      Date.now() - this.cachedUsage.fetchedAt < 15_000
+    ) {
+      return this.cachedUsage
+    }
+    if (!this.inFlightUsage) {
+      this.inFlightUsage = (async () => {
+        const res = await this.queryUsageFn()
+        if (res.ok) {
+          this.cachedUsage = res
+        }
+        return res
+      })().finally(() => {
+        this.inFlightUsage = undefined
+      })
+    }
+    return this.inFlightUsage
   }
 
   async loadCachedModels(): Promise<{ readonly stale: boolean; readonly changed: boolean }> {
@@ -4104,11 +4135,12 @@ export class SessionBridgeManager {
       const text = (update.content as any)?.text
       if (typeof text !== "string" || text.length === 0) return
 
-      if (API_ERROR_ABORT_PATTERN.test(text)) {
+      const streamedErrorBanner = extractStreamedApiErrorBanner(text)
+      if (streamedErrorBanner) {
         turn.abortedOnApiError = true
-        if (isGlobalBreakerError(text)) {
+        if (isGlobalBreakerError(streamedErrorBanner)) {
           // Fatal/auth-level: trip the global breaker and tear the session down.
-          const rec = this.tripCircuitBreaker(text, "global")
+          const rec = this.tripCircuitBreaker(streamedErrorBanner, "global")
           s.lastError = rec.reason
           void this.runStorageRemove(s.sessionID)
 
@@ -4140,7 +4172,7 @@ export class SessionBridgeManager {
           // session intact (proc, acpSessionId, and storage all preserved) so
           // switching to a healthy model in another pool resumes seamlessly.
           const bucket = quotaBucketForModel(s.lastModelId ?? "")
-          const rec = this.tripCircuitBreaker(text, bucket)
+          const rec = this.tripCircuitBreaker(streamedErrorBanner, bucket)
           s.lastError = rec.reason
           if (s.proc && !s.proc.isClosed && s.acpSessionId) {
             s.proc.notifyCancel(s.acpSessionId)
@@ -4763,11 +4795,12 @@ export class SessionBridgeManager {
             } else if (kind === "agent_message_chunk") {
               const text = (update.content as any)?.text
               if (typeof text !== "string" || !text) return
-              if (API_ERROR_ABORT_PATTERN.test(text)) {
+              const auxBanner = extractStreamedApiErrorBanner(text)
+              if (auxBanner) {
                 finished = true
                 this.tripCircuitBreaker(
-                  text,
-                  isGlobalBreakerError(text) ? "global" : quotaBucketForModel(modelID),
+                  auxBanner,
+                  isGlobalBreakerError(auxBanner) ? "global" : quotaBucketForModel(modelID),
                 )
                 if (auxSessionId && !proc.isClosed) {
                   proc.notifyCancel(auxSessionId)
@@ -4775,7 +4808,7 @@ export class SessionBridgeManager {
                 ;(proc as any).killImmediate?.()
                 try {
                   closeBlocks(controllerRef)
-                  controllerRef.enqueue({ type: "error", error: new Error(text.trim()) })
+                  controllerRef.enqueue({ type: "error", error: new Error(auxBanner) })
                   controllerRef.close()
                 } catch {}
                 controllerRef = undefined

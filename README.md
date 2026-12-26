@@ -125,9 +125,24 @@ Everything works with zero configuration (`defaultMode: "auto"`, `defaultBridge:
 | *(env only)* | `AGY_BIN` | *(auto-detected)* | Explicit path to the `agy` (`agy.exe`) executable. |
 | *(env only)* | `ANTIGRAVITY_ACP_AUTH_METHOD` | `"oauth-personal"` *(or `"gemini-api-key"` if `GEMINI_API_KEY` set)* | Explicit ACP authentication method: `oauth-personal`, `oauth-business`, `gemini-api-key`, or `agent-platform`. |
 
-### Runtime Controls & RPC Endpoints
+### Runtime Slash Commands & RPC Endpoints
 
-- **OpenCode Desktop (2.3.x to 2.5.x):** Click the **`ACP`** pill above the composer to switch Approval Modes, toggle `+ Code Mode` vs `Pure ACP`, or run `/agy-reload` and `/agy-reset`.
+#### Universal Zero-Token Slash Commands (OpenChamber, OpenCode TUI & Desktop)
+
+Registered server-side via OpenCode's `command.transform` API, so they work in **every** client (OpenChamber Web/Desktop, OpenCode TUI, and OpenCode Desktop) with zero LLM token consumption (`resume: false` inline status notices, automatically stripped before upstream ACP turns):
+
+| Slash Command | Description |
+| :--- | :--- |
+| `/agy-status` | Show live ACP connection state, active `acpSessionId`, approval mode, tool bridge (`+ Code Mode` vs `Pure ACP`), relayed tool count, discovered model count, and active cooldown. |
+| `/agy-mode <auto\|accept-edits\|ask\|plan>` | Switch the session's ACP approval mode immediately (omit argument to view current mode). |
+| `/agy-bridge [codemode\|pure]` | Switch or toggle the session's tool bridge between `+ Code Mode` and `Pure ACP` (conversation history is preserved seamlessly on the next turn). |
+| `/agy-usage` | Query live Antigravity subscription quota (`agy usage --json`) and render remaining 5-hour & weekly limits per model group. |
+| `/agy-reset` | Dispose and reset the active `agy acp` child process for the current session. |
+| `/agy-reload` | Force live model & reasoning-effort discovery from `agy acp` and reload OpenCode providers. |
+
+#### Programmatic Controls & RPC Routes
+
+- **OpenCode Desktop (2.3.x to 2.5.x):** Click the **`ACP`** pill above the composer to switch Approval Modes, toggle `+ Code Mode` vs `Pure ACP`, or reload models.
 - **OpenChamber / HTTP API:** Drive runtime state programmatically via OpenCode's plugin RPC routes (`POST /api/rpc/antigravity-acp/<method>?directory=<workspace>` with `{"input": ...}`):
   - `getState` (`{ sessionID }`)
   - `setMode` (`{ sessionID, mode: "auto" | "accept-edits" | "default" | "plan" }`)
@@ -135,6 +150,7 @@ Everything works with zero configuration (`defaultMode: "auto"`, `defaultBridge:
   - `resetSession` (`{ sessionID }`)
   - `warmSession` (`{ sessionID? }`)
   - `reloadModels` (`{}`)
+  - `getUsage` (`{ force?: boolean }`)
 
 ---
 

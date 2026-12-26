@@ -16,6 +16,30 @@ export interface AcpSessionState {
   readonly cooldownUntil: number | null
 }
 
+export interface AcpQuotaBucket {
+  readonly id: string
+  readonly name: string
+  readonly window: string
+  readonly remainingFraction: number
+  readonly remainingPercent: number
+  readonly resetTime: string | null
+  readonly description: string | null
+}
+
+export interface AcpQuotaGroup {
+  readonly name: string
+  readonly description: string | null
+  readonly buckets: readonly AcpQuotaBucket[]
+}
+
+export interface AcpQuotaUsage {
+  readonly ok: boolean
+  readonly groups: readonly AcpQuotaGroup[]
+  readonly rawText: string
+  readonly error: string | null
+  readonly fetchedAt: number
+}
+
 const sessionIdSchema = {
   type: "object",
   properties: {
@@ -113,6 +137,63 @@ export const AcpRpc = Rpc.define({
           modelCount: { type: "number" },
         },
         required: ["modelCount"],
+        additionalProperties: false,
+      },
+    },
+    getUsage: {
+      input: {
+        type: "object",
+        properties: {
+          force: { type: "boolean" },
+        },
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: {
+          ok: { type: "boolean" },
+          groups: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                name: { type: "string" },
+                description: { anyOf: [{ type: "string" }, { type: "null" }] },
+                buckets: {
+                  type: "array",
+                  items: {
+                    type: "object",
+                    properties: {
+                      id: { type: "string" },
+                      name: { type: "string" },
+                      window: { type: "string" },
+                      remainingFraction: { type: "number" },
+                      remainingPercent: { type: "number" },
+                      resetTime: { anyOf: [{ type: "string" }, { type: "null" }] },
+                      description: { anyOf: [{ type: "string" }, { type: "null" }] },
+                    },
+                    required: [
+                      "id",
+                      "name",
+                      "window",
+                      "remainingFraction",
+                      "remainingPercent",
+                      "resetTime",
+                      "description",
+                    ],
+                    additionalProperties: false,
+                  },
+                },
+              },
+              required: ["name", "description", "buckets"],
+              additionalProperties: false,
+            },
+          },
+          rawText: { type: "string" },
+          error: { anyOf: [{ type: "string" }, { type: "null" }] },
+          fetchedAt: { type: "number" },
+        },
+        required: ["ok", "groups", "rawText", "error", "fetchedAt"],
         additionalProperties: false,
       },
     },

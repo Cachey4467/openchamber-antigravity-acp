@@ -3,6 +3,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { StringDecoder } from "node:string_decoder"
+import type { AcpQuotaBucket, AcpQuotaGroup, AcpQuotaUsage } from "./rpc.js"
 
 export class AgyNotFoundError extends Error {
   constructor(binary: string) {
@@ -1186,4 +1187,175 @@ export async function discoverAcpModels(
     options?.signal?.removeEventListener("abort", onAbort)
     await proc.dispose()
   }
+}
+
+export function parseAgyUsageOutput(stdout: string, fetchedAt = Date.now()): AcpQuotaUsage {
+  const trimmed = stdout.trim()
+  if (!trimmed) {
+    return {
+      ok: false,
+      groups: [],
+      rawText: "",
+      error: "agy usage returned empty output",
+      fetchedAt,
+    }
+  }
+
+  let parsed: any
+  try {
+    parsed = JSON.parse(trimmed)
+  } catch {
+    // Plain-text / TSV output fallback
+    return parseAgyUsageTsv(trimmed, fetchedAt)
+  }
+
+  const rawText = typeof parsed?.response === "string" ? parsed.response.trim() : trimmed
+  const rawGroups = parsed?.command?.data?.groups
+  if (Array.isArray(rawGroups) && rawGroups.length > 0) {
+    const groups: AcpQuotaGroup[] = rawGroups
+      .filter((g: any) => g && typeof g.name === "string")
+      .map((g: any) => {
+        const buckets: AcpQuotaBucket[] = Array.isArray(g.buckets)
+          ? g.buckets
+              .filter((b: any) => b && typeof b.name === "string")
+              .map((b: any, idx: number) => {
+                const fracRaw =
+                  typeof b.remaining_fraction === "number" && Number.isFinite(b.remaining_fraction)
+                    ? Math.max(0, Math.min(1, b.remaining_fraction))
+                    : 0
+                return {
+                  id: typeof b.id === "string" && b.id ? b.id : `bucket_${idx}`,
+                  name: String(b.name),
+                  window: typeof b.window === "string" && b.window ? b.window : String(b.name),
+                  remainingFraction: fracRaw,
+                  remainingPercent: Math.round(fracRaw * 100),
+                  resetTime:
+                    typeof b.reset_time === "string" && b.reset_time.trim()
+                      ? b.reset_time.trim()
+                      : null,
+                  description:
+                    typeof b.description === "string" && b.description.trim()
+                      ? b.description.trim()
+                      : null,
+                }
+              })
+          : []
+        return {
+          name: String(g.name),
+          description:
+            typeof g.description === "string" && g.description.trim() ? g.description.trim() : null,
+          buckets,
+        }
+      })
+    return {
+      ok: true,
+      groups,
+      rawText,
+      error: null,
+      fetchedAt,
+    }
+  }
+
+  if (typeof parsed?.response === "string" && parsed.response.trim()) {
+    return parseAgyUsageTsv(parsed.response.trim(), fetchedAt)
+  }
+
+  return {
+    ok: false,
+    groups: [],
+    rawText,
+    error: typeof parsed?.error === "string" ? parsed.error : "Unrecognized agy usage JSON payload",
+    fetchedAt,
+  }
+}
+
+function parseAgyUsageTsv(tsvText: string, fetchedAt: number): AcpQuotaUsage {
+  const byGroup = new Map<string, AcpQuotaBucket[]>()
+  for (const line of tsvText.split(/\r?\n/)) {
+    const parts = line.split("\t")
+    if (parts.length < 3) continue
+    const groupName = parts[0]!.trim()
+    const bucketName = parts[1]!.trim()
+    const pctMatch = /(\d+(?:\.\d+)?)%/.exec(parts[2]!.trim())
+    if (!groupName || !bucketName || !pctMatch) continue
+    const pct = Math.max(0, Math.min(100, Math.round(Number(pctMatch[1]))))
+    const resetRaw = (parts[3] ?? "").trim() || null
+    const list = byGroup.get(groupName) ?? []
+    list.push({
+      id: `${groupName}-${bucketName}`.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
+      name: bucketName,
+      window: /five\s*hour|5h/i.test(bucketName)
+        ? "5h"
+        : /week/i.test(bucketName)
+          ? "weekly"
+          : bucketName,
+      remainingFraction: pct / 100,
+      remainingPercent: pct,
+      resetTime: resetRaw,
+      description: null,
+    })
+    byGroup.set(groupName, list)
+  }
+  const groups: AcpQuotaGroup[] = [...byGroup.entries()].map(([name, buckets]) => ({
+    name,
+    description: null,
+    buckets,
+  }))
+  return {
+    ok: groups.length > 0,
+    groups,
+    rawText: tsvText,
+    error: groups.length > 0 ? null : "Could not parse quota buckets from agy usage output",
+    fetchedAt,
+  }
+}
+
+export async function queryAgyQuotaUsage(options?: {
+  readonly binaryPath?: string
+  readonly timeoutMs?: number
+}): Promise<AcpQuotaUsage> {
+  const fetchedAt = Date.now()
+  const binary = options?.binaryPath ?? resolveAgyBinary()
+  const inv = buildWindowsSpawnInvocation(binary, ["usage", "--json"])
+  return new Promise<AcpQuotaUsage>((resolve) => {
+    try {
+      execFile(
+        inv.command,
+        inv.args,
+        {
+          timeout: options?.timeoutMs ?? 15_000,
+          windowsHide: true,
+          env: buildAgySpawnEnv(),
+          ...(inv.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+        },
+        (err, stdout, stderr) => {
+          if (stdout && stdout.trim().length > 0) {
+            const parsed = parseAgyUsageOutput(stdout, fetchedAt)
+            if (parsed.ok) {
+              resolve(parsed)
+              return
+            }
+          }
+          const detail =
+            (stderr && stderr.trim()) ||
+            (err instanceof Error ? err.message : err ? String(err) : "agy usage failed")
+          resolve({
+            ok: false,
+            groups: [],
+            rawText: (stdout ?? "").trim(),
+            error: detail,
+            fetchedAt,
+          })
+        },
+      )
+    } catch (err) {
+      resolve({
+        ok: false,
+        groups: [],
+        rawText: "",
+        error: err instanceof Error ? err.message : String(err),
+        fetchedAt,
+      })
+    }
+  })
 }

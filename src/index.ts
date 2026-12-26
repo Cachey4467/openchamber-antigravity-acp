@@ -2,14 +2,19 @@ import { Plugin } from "@opencode/plugin/effect"
 import { Effect, Stream } from "effect"
 import type { AcpDiscoveredModel } from "./acp-client.js"
 import {
+  ACP_COMMAND_NOTICE_PREFIX,
   ACP_PROVIDER_ID,
   extractSafeAcpResources,
   sanitizeForAcpModel,
   sanitizeForNonAcpModel,
   type RawInstructionEntry,
 } from "./history-sanitizer.js"
-import { AcpRpc } from "./rpc.js"
-import { SessionBridgeManager } from "./session-bridge.js"
+import { AcpRpc, type AcpQuotaUsage, type AcpSessionState } from "./rpc.js"
+import {
+  SessionBridgeManager,
+  parseDefaultAcpMode,
+  parseDefaultCodeMode,
+} from "./session-bridge.js"
 import { noteAutoDerivedTitle, unwrapPromptTitleMessage } from "./title-translator.js"
 
 function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGeneration: string): any[] {
@@ -95,6 +100,73 @@ function summarizeTitleFromMessages(messages: readonly any[]): string | undefine
     return text.length > 60 ? `${text.slice(0, 57)}...` : text
   }
   return undefined
+}
+
+export function formatAcpStatusNotice(state: AcpSessionState): string {
+  const conn = state.busy
+    ? "Busy"
+    : state.starting
+      ? "Starting"
+      : state.connected
+        ? "Connected"
+        : "Standby"
+  const modeLabel = state.mode === "default" ? "ask (default)" : state.mode
+  const bridgeLabel = state.codeModeEnabled
+    ? `+ Code Mode (${state.relayedToolCount} relayed tools)`
+    : "Pure ACP (0 relayed tools)"
+  const cooldown =
+    state.cooldownUntil && state.cooldownUntil > Date.now()
+      ? `${Math.ceil((state.cooldownUntil - Date.now()) / 1000)}s remaining`
+      : "none"
+  const lines = [
+    `${ACP_COMMAND_NOTICE_PREFIX} Session Status`,
+    `- State: **${conn}**${state.acpSessionId ? ` (\`${state.acpSessionId}\`)` : ""}`,
+    `- Approval mode: **${modeLabel}**`,
+    `- Tool bridge: **${bridgeLabel}**`,
+    `- Models discovered: **${state.modelCount}**`,
+    `- Cooldown: **${cooldown}**`,
+  ]
+  if (state.lastError) {
+    lines.push(`- Last error: \`${state.lastError}\``)
+  }
+  return lines.join("\n")
+}
+
+export function formatAcpUsageNotice(usage: AcpQuotaUsage): string {
+  if (!usage.ok || usage.groups.length === 0) {
+    return `${ACP_COMMAND_NOTICE_PREFIX} Quota lookup failed: ${usage.error ?? "no quota data returned"}`
+  }
+  const rows: string[] = [
+    `${ACP_COMMAND_NOTICE_PREFIX} Account Quota`,
+    "",
+    "| Model Group | Window | Remaining | Resets (UTC) |",
+    "| :--- | :--- | :---: | :--- |",
+  ]
+  for (const g of usage.groups) {
+    for (const b of g.buckets) {
+      rows.push(`| ${g.name} | ${b.name} | **${b.remainingPercent}%** | ${b.resetTime ?? "-"} |`)
+    }
+  }
+  return rows.join("\n")
+}
+
+function postZeroTokenCommandNotice(
+  ctx: Plugin.Context,
+  sessionID: string,
+  text: string,
+): Effect.Effect<void, never, never> {
+  if (!sessionID || typeof (ctx.session as any)?.synthetic !== "function") {
+    return Effect.void
+  }
+  return ((ctx.session as any).synthetic({
+    sessionID,
+    text,
+    description: "Antigravity ACP",
+    resume: false,
+  }) as Effect.Effect<unknown, unknown, never>).pipe(
+    Effect.asVoid,
+    Effect.catchCause(() => Effect.void),
+  )
 }
 
 export default Plugin.define({
@@ -339,7 +411,114 @@ export default Plugin.define({
             yield* ctx.provider.reload()
             return { modelCount: models.length }
           }).pipe(Effect.orDie),
+        getUsage: (input) => {
+          const { force } = (input ?? {}) as { force?: boolean }
+          return Effect.promise(() => bridge.getUsage({ force }))
+        },
       })
+
+      if (typeof (ctx as any).command?.transform === "function") {
+        yield* ctx.command.transform((editor) => {
+          editor.add({
+            name: "agy-status",
+            description: "show Antigravity ACP connection, approval mode, tool bridge, and cooldown status",
+            execute: (input) =>
+              Effect.gen(function* () {
+                const st = bridge.getState(input.sessionID)
+                yield* postZeroTokenCommandNotice(ctx, input.sessionID, formatAcpStatusNotice(st))
+              }),
+          })
+
+          editor.add({
+            name: "agy-mode",
+            description: "switch Antigravity ACP approval mode [auto|accept-edits|ask|plan]",
+            execute: (input) =>
+              Effect.gen(function* () {
+                const arg = String(input.prompt?.text ?? "").trim()
+                const parsed = parseDefaultAcpMode(arg)
+                if (!parsed) {
+                  const cur = bridge.getState(input.sessionID)
+                  yield* postZeroTokenCommandNotice(
+                    ctx,
+                    input.sessionID,
+                    `${ACP_COMMAND_NOTICE_PREFIX} Current approval mode: **${cur.mode === "default" ? "ask" : cur.mode}**. Usage: \`/agy-mode auto\`, \`/agy-mode accept-edits\`, \`/agy-mode ask\`, or \`/agy-mode plan\`.`,
+                  )
+                  return
+                }
+                const next = yield* Effect.promise(() => bridge.setMode(input.sessionID, parsed))
+                yield* postZeroTokenCommandNotice(
+                  ctx,
+                  input.sessionID,
+                  `${ACP_COMMAND_NOTICE_PREFIX} Approval mode updated to **${next.mode === "default" ? "ask" : next.mode}**.`,
+                )
+              }),
+          })
+
+          editor.add({
+            name: "agy-bridge",
+            description: "toggle or set Antigravity ACP tool bridge [codemode|pure]",
+            execute: (input) =>
+              Effect.gen(function* () {
+                const arg = String(input.prompt?.text ?? "").trim()
+                const cur = bridge.getState(input.sessionID)
+                const explicit = arg ? parseDefaultCodeMode(arg, arg) : !cur.codeModeEnabled
+                if (explicit === undefined) {
+                  yield* postZeroTokenCommandNotice(
+                    ctx,
+                    input.sessionID,
+                    `${ACP_COMMAND_NOTICE_PREFIX} Current tool bridge: **${cur.codeModeEnabled ? "+ Code Mode" : "Pure ACP"}**. Usage: \`/agy-bridge codemode\` or \`/agy-bridge pure\` (omit argument to toggle).`,
+                  )
+                  return
+                }
+                const next = yield* Effect.promise(() => bridge.setCodeMode(input.sessionID, explicit))
+                yield* postZeroTokenCommandNotice(
+                  ctx,
+                  input.sessionID,
+                  `${ACP_COMMAND_NOTICE_PREFIX} Tool bridge switched to **${next.codeModeEnabled ? "+ Code Mode" : "Pure ACP"}** (conversation history preserved via plain-text handoff on next turn).`,
+                )
+              }),
+          })
+
+          editor.add({
+            name: "agy-usage",
+            description: "check live Antigravity subscription quota (5h and weekly remaining limits)",
+            execute: (input) =>
+              Effect.gen(function* () {
+                const usage = yield* Effect.promise(() => bridge.getUsage({ force: true }))
+                yield* postZeroTokenCommandNotice(ctx, input.sessionID, formatAcpUsageNotice(usage))
+              }),
+          })
+
+          editor.add({
+            name: "agy-reset",
+            description: "reset the active Antigravity ACP process for this session",
+            execute: (input) =>
+              Effect.gen(function* () {
+                yield* Effect.promise(() => bridge.resetSession(input.sessionID))
+                yield* postZeroTokenCommandNotice(
+                  ctx,
+                  input.sessionID,
+                  `${ACP_COMMAND_NOTICE_PREFIX} Active ACP session reset. Your next message will open a fresh ACP session.`,
+                )
+              }),
+          })
+
+          editor.add({
+            name: "agy-reload",
+            description: "refresh live Antigravity models and reasoning effort variants from agy acp",
+            execute: (input) =>
+              Effect.gen(function* () {
+                const { models } = yield* Effect.promise(() => bridge.refreshModels({ force: true }))
+                yield* ctx.provider.reload().pipe(Effect.catchCause(() => Effect.void))
+                yield* postZeroTokenCommandNotice(
+                  ctx,
+                  input.sessionID,
+                  `${ACP_COMMAND_NOTICE_PREFIX} Reloaded **${models.length}** Antigravity models from \`agy acp\`.`,
+                )
+              }),
+          })
+        })
+      }
 
       if (cacheStatus.stale) {
         yield* Effect.forkScoped(
@@ -374,112 +553,114 @@ export default Plugin.define({
             ],
           })
           .pipe(
-            Stream.runForEach((evt: any) => {
-              const sid = evt?.data?.sessionID
-              if (typeof sid !== "string" || sid.length === 0) {
-                return Effect.void
-              }
-              if (evt.type === "session.revert.committed") {
-                return Effect.promise(() => bridge.markRevertCommitted(sid))
-              }
-              if (evt.type === "session.deleted") {
-                return Effect.promise(() => bridge.deleteSession(sid))
-              }
-              if (evt.type === "session.forked") {
-                const parentID = evt?.data?.parentID
-                if (typeof parentID === "string" && parentID.length > 0) {
-                  return Effect.sync(() => bridge.handleSessionForked(sid, parentID))
+            Stream.runForEach((evt: any) =>
+              Effect.suspend(() => {
+                const sid = evt?.data?.sessionID
+                if (typeof sid !== "string" || sid.length === 0) {
+                  return Effect.void
                 }
-                return Effect.void
-              }
-              if (!bridge.hasSession(sid)) {
-                return Effect.void
-              }
-              if (evt.type === "session.moved") {
-                const dir = evt?.data?.location?.directory
-                if (typeof dir === "string" && dir.length > 0) {
-                  return Effect.promise(() => bridge.handleSessionMoved(sid, dir))
+                if (evt.type === "session.revert.committed") {
+                  return Effect.promise(() => bridge.markRevertCommitted(sid))
                 }
-                return Effect.void
-              }
-              if (evt.type === "session.renamed") {
-                const newTitle = typeof evt?.data?.title === "string" ? evt.data.title : undefined
-                return Effect.sync(() => bridge.handleSessionRenamed(sid, newTitle))
-              }
-              if (evt.type === "session.compaction.ended") {
-                return Effect.promise(() => bridge.handleSessionCompacted(sid))
-              }
-              if (evt.type === "session.permissions") {
-                const perms = evt?.data?.permissions
-                if (Array.isArray(perms)) {
-                  return Effect.sync(() => bridge.handleSessionPermissionsUpdated(sid, perms))
+                if (evt.type === "session.deleted") {
+                  return Effect.promise(() => bridge.deleteSession(sid))
                 }
-                return Effect.void
-              }
-              if (evt.type === "session.agent.selected") {
-                const agent = evt?.data?.agent
-                if (typeof agent === "string" && agent.length > 0) {
-                  return Effect.sync(() => bridge.handleSessionAgentSelected(sid, agent))
+                if (evt.type === "session.forked") {
+                  const parentID = evt?.data?.parentID
+                  if (typeof parentID === "string" && parentID.length > 0) {
+                    return Effect.sync(() => bridge.handleSessionForked(sid, parentID))
+                  }
+                  return Effect.void
                 }
-                return Effect.void
-              }
-              if (evt.type === "session.inbox.enqueued") {
-                const inboxID = evt?.data?.inboxID
-                if (typeof inboxID === "string" && inboxID.length > 0) {
-                  return Effect.sync(() => bridge.handleInboxEnqueued(sid, inboxID, evt?.data?.item))
+                if (!bridge.hasSession(sid)) {
+                  return Effect.void
                 }
-                return Effect.void
-              }
-              if (evt.type === "session.inbox.delivery.changed") {
-                const inboxID = evt?.data?.inboxID
-                const delivery = evt?.data?.delivery
-                if (
-                  typeof inboxID === "string" &&
-                  inboxID.length > 0 &&
-                  (delivery === "steer" || delivery === "queue")
-                ) {
-                  return Effect.sync(() => bridge.handleInboxDeliveryChanged(sid, inboxID, delivery))
+                if (evt.type === "session.moved") {
+                  const dir = evt?.data?.location?.directory
+                  if (typeof dir === "string" && dir.length > 0) {
+                    return Effect.promise(() => bridge.handleSessionMoved(sid, dir))
+                  }
+                  return Effect.void
                 }
-                return Effect.void
-              }
-              if (evt.type === "session.inbox.delivered") {
-                const inboxID = evt?.data?.inboxID
-                if (typeof inboxID === "string" && inboxID.length > 0) {
-                  return Effect.sync(() => bridge.handleInboxDelivered(sid, inboxID))
+                if (evt.type === "session.renamed") {
+                  const newTitle = typeof evt?.data?.title === "string" ? evt.data.title : undefined
+                  return Effect.sync(() => bridge.handleSessionRenamed(sid, newTitle))
                 }
-                return Effect.void
-              }
-              if (evt.type === "session.inbox.cancelled") {
-                const inboxID = evt?.data?.inboxID
-                if (typeof inboxID === "string" && inboxID.length > 0) {
-                  return Effect.sync(() => bridge.handleInboxCancelled(sid, inboxID))
+                if (evt.type === "session.compaction.ended") {
+                  return Effect.promise(() => bridge.handleSessionCompacted(sid))
                 }
-                return Effect.void
-              }
-              if (evt.type === "session.revert.staged") {
-                return Effect.sync(() => bridge.markRevertStaged(sid))
-              }
-              if (evt.type === "session.revert.cleared") {
-                return Effect.sync(() => bridge.clearRevertStaged(sid))
-              }
-              if (evt.type === "session.tool.success") {
-                const toolCallId = evt?.data?.id
-                const answers = evt?.data?.metadata?.answers
-                if (typeof toolCallId === "string" && Array.isArray(answers)) {
-                  return Effect.sync(() => bridge.recordQuestionToolAnswers(sid, toolCallId, answers))
+                if (evt.type === "session.permissions") {
+                  const perms = evt?.data?.permissions
+                  if (Array.isArray(perms)) {
+                    return Effect.sync(() => bridge.handleSessionPermissionsUpdated(sid, perms))
+                  }
+                  return Effect.void
                 }
-                return Effect.void
-              }
-              return Effect.promise(async () => {
-                await bridge.handleInterrupt(
-                  sid,
-                  evt.type === "session.execution.interrupted"
-                    ? "Interrupted by user"
-                    : "Session execution failed",
-                )
-              })
-            }),
-            Effect.catch(() => Effect.void),
+                if (evt.type === "session.agent.selected") {
+                  const agent = evt?.data?.agent
+                  if (typeof agent === "string" && agent.length > 0) {
+                    return Effect.sync(() => bridge.handleSessionAgentSelected(sid, agent))
+                  }
+                  return Effect.void
+                }
+                if (evt.type === "session.inbox.enqueued") {
+                  const inboxID = evt?.data?.inboxID
+                  if (typeof inboxID === "string" && inboxID.length > 0) {
+                    return Effect.sync(() => bridge.handleInboxEnqueued(sid, inboxID, evt?.data?.item))
+                  }
+                  return Effect.void
+                }
+                if (evt.type === "session.inbox.delivery.changed") {
+                  const inboxID = evt?.data?.inboxID
+                  const delivery = evt?.data?.delivery
+                  if (
+                    typeof inboxID === "string" &&
+                    inboxID.length > 0 &&
+                    (delivery === "steer" || delivery === "queue")
+                  ) {
+                    return Effect.sync(() => bridge.handleInboxDeliveryChanged(sid, inboxID, delivery))
+                  }
+                  return Effect.void
+                }
+                if (evt.type === "session.inbox.delivered") {
+                  const inboxID = evt?.data?.inboxID
+                  if (typeof inboxID === "string" && inboxID.length > 0) {
+                    return Effect.sync(() => bridge.handleInboxDelivered(sid, inboxID))
+                  }
+                  return Effect.void
+                }
+                if (evt.type === "session.inbox.cancelled") {
+                  const inboxID = evt?.data?.inboxID
+                  if (typeof inboxID === "string" && inboxID.length > 0) {
+                    return Effect.sync(() => bridge.handleInboxCancelled(sid, inboxID))
+                  }
+                  return Effect.void
+                }
+                if (evt.type === "session.revert.staged") {
+                  return Effect.sync(() => bridge.markRevertStaged(sid))
+                }
+                if (evt.type === "session.revert.cleared") {
+                  return Effect.sync(() => bridge.clearRevertStaged(sid))
+                }
+                if (evt.type === "session.tool.success") {
+                  const toolCallId = evt?.data?.id
+                  const answers = evt?.data?.metadata?.answers
+                  if (typeof toolCallId === "string" && Array.isArray(answers)) {
+                    return Effect.sync(() => bridge.recordQuestionToolAnswers(sid, toolCallId, answers))
+                  }
+                  return Effect.void
+                }
+                return Effect.promise(async () => {
+                  await bridge.handleInterrupt(
+                    sid,
+                    evt.type === "session.execution.interrupted"
+                      ? "Interrupted by user"
+                      : "Session execution failed",
+                  )
+                })
+              }).pipe(Effect.catchCause(() => Effect.void)),
+            ),
+            Effect.catchCause(() => Effect.void),
           ),
       )
 
