@@ -76,14 +76,23 @@ The plugin runs inside the OpenCode v2 server process (supporting both single-ma
 
 ## Installation
 
-### Option 1: Install via OpenCode CLI (GitHub)
+### Option 1: Install via OpenCode CLI (GitHub — Recommended)
 
 ```bash
 opencode plugin add github:Cachey4467/openchamber-antigravity-acp
 opencode service restart
 ```
 
-### Option 2: Clone into OpenCode's Plugin Directory
+### Option 2: Pre-Flight Doctor & Config Helper CLI (`bunx` / `npx`)
+
+Run pre-flight CLI/auth/quota checks or idempotently register default options (`--mode`, `--bridge`, `--config-dir`) before starting OpenCode:
+
+```bash
+bunx github:Cachey4467/openchamber-antigravity-acp doctor
+bunx github:Cachey4467/openchamber-antigravity-acp setup --mode auto --bridge codemode
+```
+
+### Option 3: Clone into OpenCode's Plugin Directory
 
 > **Note:** OpenCode's directory auto-discovery requires a real plugin directory under `plugins/` (top-level directory symlinks are skipped by `dirent.isDirectory()`), or an explicit entry in `opencode.json` `"plugins"`.
 
@@ -148,9 +157,9 @@ Registered server-side via OpenCode's `command.transform` API, so they work in *
 
 #### OpenChamber Companion Extension (`extensions/openchamber-acp-status`)
 
-For **OpenChamber `v2.8.0+`** users (both same-host and browser/desktop clients connected to a **remote headless OpenCode server**), this repository includes a zero-dependency companion extension under [`extensions/openchamber-acp-status`](./extensions/openchamber-acp-status/README.md):
+For **OpenChamber `v2.8.0+`** users (both same-host and browser/desktop clients connected to a **remote headless OpenCode server**), this repository is **directly installable as a zero-dependency OpenChamber extension**:
 
-1. Open OpenChamber **Settings -> Extensions -> Add folder** and select `extensions/openchamber-acp-status` (approve the `service` capability).
+1. **1-Click Git Install (Recommended):** Open OpenChamber **Settings -> Extensions -> Install from Git URL**, paste `https://github.com/Cachey4467/openchamber-antigravity-acp`, and approve the `service` (`agy`) capability (or upload `openchamber-acp-status-v0.9.0.zip` from GitHub Releases / **Add folder** `extensions/openchamber-acp-status`).
 2. **Automatic visual integration:**
    - Adds a theme-adaptive vector brand icon (`providerLogos`) for all `antigravity-acp/*` models across the model picker, chat headers, session rows, and Usage cards.
    - Registers a native **OpenChamber Usage Provider** (`provides: ["quota"]`) powering the header quota meter, **Settings -> Usage -> Antigravity ACP**, Desktop tray, and Mobile usage view via official `agy usage --json`.

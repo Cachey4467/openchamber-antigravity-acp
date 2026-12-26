@@ -1,7 +1,7 @@
 {
   "name": "openchamber-antigravity-acp",
-  "version": "0.8.0",
-  "description": "First-class Antigravity (agy acp) provider plugin for OpenCode v2 and OpenChamber: Thin ACP mode, native Psychoscript Desktop GUI, companion OpenChamber Usage & Work Status extension, seamless cross-model handoff, and Pure ACP opt-out.",
+  "version": "0.9.0",
+  "description": "First-class Antigravity (agy acp) provider plugin for OpenCode v2 and OpenChamber: Thin ACP mode, native Psychoscript Desktop GUI, 1-click Git-installable OpenChamber Usage & Work Status extension, seamless cross-model handoff, and Pure ACP opt-out.",
   "author": "Cachey4467",
   "license": "MIT",
   "repository": {
@@ -16,6 +16,7 @@
     "opencode",
     "opencode-plugin",
     "openchamber",
+    "openchamber-extension",
     "antigravity",
     "acp",
     "agent-client-protocol",
@@ -23,21 +24,95 @@
     "codemode"
   ],
   "type": "module",
+  "bin": {
+    "openchamber-antigravity-acp": "./bin/openchamber-antigravity-acp.mjs"
+  },
   "exports": {
     ".": "./src/index.ts",
     "./rpc": "./src/rpc.ts",
     "./gui-experimental": "./gui/plugin.toml"
   },
   "files": [
+    "bin",
     "src",
     "gui",
     "extensions",
     "README.md",
     "LICENSE"
   ],
+  "openchamber": {
+    "apiVersion": 1,
+    "engines": {
+      "openchamber": ">=2.8.0"
+    },
+    "id": "antigravity-acp",
+    "name": "Antigravity ACP",
+    "icon": "extensions/openchamber-acp-status/icon.svg",
+    "contributes": {
+      "providerLogos": {
+        "antigravity-acp": "extensions/openchamber-acp-status/icon.svg"
+      },
+      "service": {
+        "entry": "extensions/openchamber-acp-status/service/main.js",
+        "runtime": "host",
+        "provides": [
+          "quota"
+        ],
+        "permissions": {
+          "exec": [
+            "agy"
+          ]
+        }
+      },
+      "quota": {
+        "providers": []
+      },
+      "statusSection": {
+        "source": {
+          "path": "/status",
+          "interval": 5000
+        },
+        "title": "Antigravity ACP"
+      },
+      "settings": [
+        {
+          "title": "OpenCode RPC Bridge (Optional)",
+          "fields": [
+            {
+              "id": "opencode-url",
+              "type": "text",
+              "label": "OpenCode server URL",
+              "default": "",
+              "description": "Optional OpenCode v2 URL (for example http://127.0.0.1:49375 or a remote server) to fetch remote quota and enable 1-click Approval Mode, Tool Bridge, Session Reset, Model Reload, and Doctor controls in Work Status. Leave blank to query local agy usage directly."
+            },
+            {
+              "id": "opencode-username",
+              "type": "text",
+              "label": "OpenCode Basic Auth username",
+              "default": "opencode"
+            },
+            {
+              "id": "opencode-password",
+              "type": "text",
+              "label": "OpenCode Basic Auth password",
+              "secret": true,
+              "description": "Stored encrypted in OpenChamber's secret store and used only by the host service when calling OpenCode RPC."
+            },
+            {
+              "id": "agy-bin",
+              "type": "text",
+              "label": "Local agy binary path",
+              "default": "",
+              "description": "Optional path to agy executable when running local quota checks without an OpenCode RPC URL."
+            }
+          ]
+        }
+      ]
+    }
+  },
   "scripts": {
-    "build": "bun run typecheck",
-    "check:extension": "bun ./node_modules/@openchamber/sdk/scripts/check-guest.ts extensions/openchamber-acp-status",
+    "check:extension": "bun ./node_modules/@openchamber/sdk/scripts/check-guest.ts . && bun ./node_modules/@openchamber/sdk/scripts/check-guest.ts extensions/openchamber-acp-status",
+    "pack:extension": "node ./bin/openchamber-antigravity-acp.mjs pack-extension",
     "test": "bun test",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p gui/tsconfig.json"
   },

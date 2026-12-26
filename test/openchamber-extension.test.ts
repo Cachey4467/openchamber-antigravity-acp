@@ -93,13 +93,27 @@ const SAMPLE_USAGE_JSON = JSON.stringify({
   },
 })
 
-describe("OpenChamber Companion Extension (extensions/openchamber-acp-status)", () => {
-  test("manifest parses cleanly against @openchamber/sdk, ships self-contained assets, and stays version-synced with root package.json", () => {
-    const rootPkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8"))
+describe("OpenChamber Companion Extension (root Git-URL manifest & extensions/openchamber-acp-status)", () => {
+  test("both root package.json (1-click Git install) and subfolder manifest parse cleanly against @openchamber/sdk and stay version-synced", () => {
+    const rootPkgRaw = fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8")
+    const rootPkg = JSON.parse(rootPkgRaw)
     const extPkgRaw = fs.readFileSync(path.join(EXT_ROOT, "package.json"), "utf8")
     const extPkg = JSON.parse(extPkgRaw)
 
     expect(extPkg.version).toBe(rootPkg.version)
+
+    const rootParsed = parseManifestJson(rootPkgRaw, { hostVersion: "2.12.0" })
+    expect(rootParsed.ok).toBe(true)
+    if (rootParsed.ok) {
+      expect(rootParsed.manifest.contributes.panel.id).toBe("antigravity-acp")
+      expect(rootParsed.manifest.contributes.providerLogos?.["antigravity-acp"]).toBe(
+        "extensions/openchamber-acp-status/icon.svg",
+      )
+      expect(rootParsed.manifest.contributes.service?.entry).toBe(
+        "extensions/openchamber-acp-status/service/main.js",
+      )
+      expect(rootParsed.manifest.contributes.service?.provides).toEqual(["quota"])
+    }
 
     const parsed = parseManifestJson(extPkgRaw, { hostVersion: "2.12.0" })
     expect(parsed.ok).toBe(true)
