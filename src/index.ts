@@ -1,0 +1,491 @@
+import { Plugin } from "@opencode/plugin/effect"
+import { Effect, Stream } from "effect"
+import type { AcpDiscoveredModel } from "./acp-client.js"
+import {
+  ACP_PROVIDER_ID,
+  extractSafeAcpResources,
+  sanitizeForAcpModel,
+  sanitizeForNonAcpModel,
+  type RawInstructionEntry,
+} from "./history-sanitizer.js"
+import { AcpRpc } from "./rpc.js"
+import { SessionBridgeManager } from "./session-bridge.js"
+import { noteAutoDerivedTitle, unwrapPromptTitleMessage } from "./title-translator.js"
+
+function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGeneration: string): any[] {
+  return models.map((m) => ({
+    id: m.id,
+    modelID: m.id,
+    providerID: ACP_PROVIDER_ID,
+    type: "chat",
+    family: m.family ?? m.id,
+    name: m.name,
+    package: "aisdk:antigravity-acp",
+    // Per-bridge-generation marker. OpenCode caches LanguageModelV3 objects
+    // keyed by {providerID, id, modelID, package, settings, headers, body,
+    // limit} and never evicts on plugin reload, so a reloaded plugin would
+    // otherwise keep resolving to the disposed bridge's stale LM. Bumping this
+    // inert settings field forces a cache miss so turns resolve to the live
+    // bridge. Ignored semantically (our sdk/language hooks override everything).
+    settings: { antigravityBridgeGeneration: bridgeGeneration },
+    capabilities: {
+      tools: true,
+      input: ["text", "image"],
+      output: ["text"],
+    },
+    variants: m.variants.map((v) => ({ id: v.id })),
+    time: { released: 0 },
+    cost: [],
+    status: "active",
+    enabled: true,
+    limit: {
+      context: 1048576,
+      output: 65536,
+    },
+  }))
+}
+
+const PRIVATE_REVIEW_TOOLS = new Set(["review_read", "review_submit"])
+const PERMISSION_GATED_OPENCHAMBER_TOOLS = ["openchamber_workflow_answer", "openchamber_report"] as const
+
+export function filterGatedOpenChamberTools(
+  tools: Record<string, any> | undefined,
+  opts: {
+    readonly agent?: string
+    readonly permissions?: readonly any[]
+    readonly isSubagent?: boolean
+  },
+): Record<string, any> {
+  if (!tools || typeof tools !== "object") return {}
+  const reviewing = opts.agent === "openchamber-private-review"
+  const perms = Array.isArray(opts.permissions) ? opts.permissions : []
+  const isSubagent = Boolean(opts.isSubagent)
+
+  let filtered: Record<string, any> | undefined
+  const ensureCopy = () => {
+    if (!filtered) filtered = { ...tools }
+    return filtered
+  }
+
+  for (const name of Object.keys(tools)) {
+    const isPrivateTool = PRIVATE_REVIEW_TOOLS.has(name)
+    if (reviewing !== isPrivateTool) {
+      delete ensureCopy()[name]
+      continue
+    }
+    if ((PERMISSION_GATED_OPENCHAMBER_TOOLS as readonly string[]).includes(name)) {
+      const allowed = perms.some((r: any) => r?.action === name && r?.effect === "allow")
+      if (!allowed || (isSubagent && name === "openchamber_report")) {
+        delete ensureCopy()[name]
+      }
+    }
+  }
+  return filtered ?? tools
+}
+
+function summarizeTitleFromMessages(messages: readonly any[]): string | undefined {
+  for (const msg of messages) {
+    if (msg?.role !== "user" || !Array.isArray(msg.content)) continue
+    const raw = msg.content
+      .filter((p: any) => p?.type === "text" && typeof p.text === "string")
+      .map((p: any) => p.text)
+      .join(" ")
+    const text = unwrapPromptTitleMessage(raw).replace(/\s+/g, " ").trim()
+    if (!text) continue
+    return text.length > 60 ? `${text.slice(0, 57)}...` : text
+  }
+  return undefined
+}
+
+export default Plugin.define({
+  id: ACP_PROVIDER_ID,
+  effect: (ctx) =>
+    Effect.gen(function* () {
+      const bridgeGeneration = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+      const bridge = new SessionBridgeManager(ctx, ctx.location.directory, undefined, {
+        onCatalogChanged: () => {
+          Effect.runFork(ctx.provider.reload().pipe(Effect.catch(() => Effect.void)))
+        },
+      })
+
+      yield* Effect.addFinalizer(() => Effect.promise(() => bridge.disposeAll()))
+
+      const cacheStatus = yield* Effect.promise(() => bridge.loadCachedModels())
+
+      yield* ctx.provider.transform((editor) => {
+        if (editor.get(ACP_PROVIDER_ID as any)) {
+          editor.remove(ACP_PROVIDER_ID as any)
+        }
+        editor.add({
+          info: {
+            id: ACP_PROVIDER_ID as any,
+            name: "Antigravity (ACP)",
+            activation: "enabled",
+            package: "aisdk:antigravity-acp",
+          } as any,
+          models: buildModelEntries(bridge.getModels(), bridgeGeneration) as any,
+        })
+      })
+
+      // Both sdk and language AISDK hooks are required when using "aisdk:antigravity-acp"
+      yield* ctx.aisdk.hook(
+        "sdk",
+        (input) =>
+          Effect.sync(() => {
+            input.sdk = {
+              languageModel: (id: string) => bridge.createLanguageModel(id),
+            }
+          }),
+        { providerID: ACP_PROVIDER_ID as any },
+      )
+
+      yield* ctx.aisdk.hook(
+        "language",
+        (input) =>
+          Effect.sync(() => {
+            const id = String(input.model.modelID ?? input.model.id)
+            input.language = bridge.createLanguageModel(id)
+          }),
+        { providerID: ACP_PROVIDER_ID as any },
+      )
+
+      // Thin ACP: zero outer-harness prompt injection. Snapshot the live tool
+      // catalog and allowlisted dynamic OpenChamber/OpenCode MCP resources for
+      // the in-process `oc` relay, then always clear outer system instructions.
+      // `input.tools` is preserved in Code Mode so relayed tool round-trips are
+      // permitted, cleared (`{}`) in Pure ACP opt-out (schemas are never injected).
+      yield* ctx.session.hook("context", (input) =>
+        Effect.gen(function* () {
+          if (input.model.providerID === ACP_PROVIDER_ID) {
+            sanitizeForAcpModel(input.messages as any[])
+            bridge.recordPromotedMessages(input.sessionID, input.messages as any[])
+
+            // Query OpenCode's instruction-entry store directly so dynamic
+            // `openchamber.*` resources survive even when earlier plugins (such
+            // as `oh-my-opencode-slim`) collapse `input.system` and strip metadata.
+            const rawDirectEntries: unknown =
+              typeof (ctx.session as any)?.instructions?.entry?.list === "function"
+                ? yield* ((ctx.session as any).instructions.entry.list({
+                    sessionID: input.sessionID,
+                  }) as Effect.Effect<unknown, unknown, never>).pipe(
+                    Effect.catch(() => Effect.succeed([])),
+                  )
+                : []
+            const entryList: readonly any[] = Array.isArray(rawDirectEntries)
+              ? rawDirectEntries
+              : Array.isArray((rawDirectEntries as any)?.data)
+                ? (rawDirectEntries as any).data
+                : []
+            const directEntries: RawInstructionEntry[] = []
+            for (const entry of entryList) {
+              const key = typeof entry?.key === "string" ? entry.key : ""
+              if (!key) continue
+              const val = entry?.value
+              const text =
+                typeof val === "string"
+                  ? val
+                  : val !== undefined && val !== null
+                    ? JSON.stringify(val, null, 2)
+                    : ""
+              if (text.trim()) {
+                directEntries.push({ key, text })
+              }
+            }
+
+            // Mirror OpenChamber's tool gating (`openchamber_report`,
+            // `openchamber_workflow_answer`, and `review_read`/`review_submit`)
+            // so gated tools never leak when directory auto-discovery loads us
+            // before OpenChamber.
+            const needsSessionLookup =
+              input.tools &&
+              PERMISSION_GATED_OPENCHAMBER_TOOLS.some((name) => Object.hasOwn(input.tools, name))
+            let perms: readonly any[] | undefined
+            let isSubagent = false
+            if (needsSessionLookup && typeof ctx.session?.get === "function") {
+              const rawSess: any = yield* ctx.session
+                .get({ sessionID: input.sessionID as any })
+                .pipe(Effect.catch(() => Effect.succeed(undefined)))
+              const sessInfo = rawSess?.data ?? rawSess
+              perms = sessInfo?.permissions
+              isSubagent = Boolean(sessInfo?.parentID)
+            }
+            const snapshotTools = filterGatedOpenChamberTools(input.tools, {
+              agent: input.agent,
+              permissions: perms,
+              isSubagent,
+            })
+
+            const resources = extractSafeAcpResources(input.system as any[], directEntries)
+            bridge.updateContextSnapshot(input.sessionID, {
+              systemText: "",
+              agent: input.agent,
+              tools: snapshotTools,
+              resources,
+            })
+            input.system = []
+            // Only clear OpenCode's request tool allowlist in Pure ACP mode;
+            // when + Code Mode is enabled, OpenCode needs `input.tools` intact
+            // so relayed tool-call round-trips (e.g. `execute`) are permitted
+            // (our `doStream` ignores `options.tools` and never injects schemas).
+            if (!bridge.getState(input.sessionID).codeModeEnabled) {
+              input.tools = {}
+            }
+          } else {
+            sanitizeForNonAcpModel(input.messages as any[])
+            if (bridge.hasSession(input.sessionID)) {
+              void bridge.evictIdleProc(input.sessionID)
+            }
+          }
+        }),
+      )
+
+      // Cross-model hygiene for compaction & auxiliary generate requests (e.g.
+      // `/compact`, `/btw`, `/goal`) so non-ACP serializers never crash on
+      // historical ACP `providerExecuted` tool parts.
+      yield* ctx.session.hook("compaction", (input) =>
+        Effect.sync(() => {
+          if (input.model.providerID === ACP_PROVIDER_ID) {
+            sanitizeForAcpModel(input.messages as any[])
+          } else {
+            sanitizeForNonAcpModel(input.messages as any[])
+          }
+        }),
+      )
+
+      yield* ctx.session.hook("generate", (input) =>
+        Effect.sync(() => {
+          if (input.model.providerID === ACP_PROVIDER_ID) {
+            sanitizeForAcpModel(input.messages as any[])
+          } else {
+            sanitizeForNonAcpModel(input.messages as any[])
+          }
+        }),
+      )
+
+      // Never allow OpenCode outer retry loops on upstream Antigravity ACP turns:
+      // `agy acp` manages internal execution and our bridge fails fast on attempt 1.
+      // Allow a single retry ONLY for a pure local pre-prompt startup timeout
+      // (`initialize` / `authenticate`), before any upstream LLM call occurred.
+      yield* ctx.session.hook(
+        "retry",
+        (input) =>
+          Effect.sync(() => {
+            const msg = String((input.error as any)?.message ?? "")
+            const isLocalStartupTimeout =
+              input.attempt === 1 && /ACP request (initialize|authenticate) timed out/i.test(msg)
+            input.decision = isLocalStartupTimeout ? { retry: true, delay: 1000 } : { retry: false }
+          }),
+        { providerID: ACP_PROVIDER_ID as any },
+      )
+
+      // Pass exact sessionID, request kind, and selected variant into LanguageModelV3.doStream via headers
+      yield* ctx.session.hook(
+        "model.request",
+        (input) =>
+          Effect.sync(() => {
+            input.headers["x-opencode-session-id"] = input.sessionID
+            input.headers["x-opencode-request-kind"] = input.kind
+            input.headers["x-opencode-agent"] = input.agent
+            input.headers["x-opencode-variant"] = input.model.variant ?? ""
+          }),
+        { providerID: ACP_PROVIDER_ID as any },
+      )
+
+      // Avoid burning an ACP session/turn just to auto-title new threads
+      yield* ctx.session.hook(
+        "title",
+        (input) =>
+          Effect.sync(() => {
+            if (input.result) return
+            const derived = summarizeTitleFromMessages(input.messages as any[])
+            if (derived) {
+              input.result = derived
+              noteAutoDerivedTitle(derived, input.sessionID)
+            }
+          }),
+        { providerID: ACP_PROVIDER_ID as any },
+      )
+
+      yield* ctx.rpc.register(AcpRpc, {
+        getState: (input) => {
+          const { sessionID } = input as { sessionID: string }
+          return Effect.sync(() => bridge.getState(sessionID))
+        },
+        setMode: (input) => {
+          const { sessionID, mode } = input as {
+            sessionID: string
+            mode: "auto" | "accept-edits" | "default" | "plan"
+          }
+          return Effect.promise(() => bridge.setMode(sessionID, mode))
+        },
+        setCodeMode: (input) => {
+          const { sessionID, codeModeEnabled } = input as {
+            sessionID: string
+            codeModeEnabled: boolean
+          }
+          return Effect.promise(() => bridge.setCodeMode(sessionID, codeModeEnabled))
+        },
+        resetSession: (input) => {
+          const { sessionID } = input as { sessionID: string }
+          return Effect.promise(() => bridge.resetSession(sessionID))
+        },
+        warmSession: (input) => {
+          const { sessionID } = input as { sessionID?: string }
+          return Effect.promise(() => bridge.warmSession(sessionID))
+        },
+        reloadModels: () =>
+          Effect.gen(function* () {
+            const { models } = yield* Effect.promise(() => bridge.refreshModels({ force: true }))
+            yield* ctx.provider.reload()
+            return { modelCount: models.length }
+          }).pipe(Effect.orDie),
+      })
+
+      if (cacheStatus.stale) {
+        yield* Effect.forkScoped(
+          Effect.promise(() => bridge.refreshModelsInBackground()).pipe(
+            Effect.catch(() => Effect.void),
+          ),
+        )
+      }
+
+      // Ensure Stop / Esc / failures / session lifecycle / steering inbox sync `agy acp` cleanly
+      yield* Effect.forkScoped(
+        ctx.event
+          .subscribe({
+            types: [
+              "session.execution.interrupted",
+              "session.execution.failed",
+              "session.deleted",
+              "session.moved",
+              "session.forked",
+              "session.renamed",
+              "session.compaction.ended",
+              "session.permissions",
+              "session.agent.selected",
+              "session.inbox.enqueued",
+              "session.inbox.delivery.changed",
+              "session.inbox.delivered",
+              "session.inbox.cancelled",
+              "session.revert.staged",
+              "session.revert.cleared",
+              "session.revert.committed",
+              "session.tool.success",
+            ],
+          })
+          .pipe(
+            Stream.runForEach((evt: any) => {
+              const sid = evt?.data?.sessionID
+              if (typeof sid !== "string" || sid.length === 0) {
+                return Effect.void
+              }
+              if (evt.type === "session.revert.committed") {
+                return Effect.promise(() => bridge.markRevertCommitted(sid))
+              }
+              if (evt.type === "session.deleted") {
+                return Effect.promise(() => bridge.deleteSession(sid))
+              }
+              if (evt.type === "session.forked") {
+                const parentID = evt?.data?.parentID
+                if (typeof parentID === "string" && parentID.length > 0) {
+                  return Effect.sync(() => bridge.handleSessionForked(sid, parentID))
+                }
+                return Effect.void
+              }
+              if (!bridge.hasSession(sid)) {
+                return Effect.void
+              }
+              if (evt.type === "session.moved") {
+                const dir = evt?.data?.location?.directory
+                if (typeof dir === "string" && dir.length > 0) {
+                  return Effect.promise(() => bridge.handleSessionMoved(sid, dir))
+                }
+                return Effect.void
+              }
+              if (evt.type === "session.renamed") {
+                const newTitle = typeof evt?.data?.title === "string" ? evt.data.title : undefined
+                return Effect.sync(() => bridge.handleSessionRenamed(sid, newTitle))
+              }
+              if (evt.type === "session.compaction.ended") {
+                return Effect.promise(() => bridge.handleSessionCompacted(sid))
+              }
+              if (evt.type === "session.permissions") {
+                const perms = evt?.data?.permissions
+                if (Array.isArray(perms)) {
+                  return Effect.sync(() => bridge.handleSessionPermissionsUpdated(sid, perms))
+                }
+                return Effect.void
+              }
+              if (evt.type === "session.agent.selected") {
+                const agent = evt?.data?.agent
+                if (typeof agent === "string" && agent.length > 0) {
+                  return Effect.sync(() => bridge.handleSessionAgentSelected(sid, agent))
+                }
+                return Effect.void
+              }
+              if (evt.type === "session.inbox.enqueued") {
+                const inboxID = evt?.data?.inboxID
+                if (typeof inboxID === "string" && inboxID.length > 0) {
+                  return Effect.sync(() => bridge.handleInboxEnqueued(sid, inboxID, evt?.data?.item))
+                }
+                return Effect.void
+              }
+              if (evt.type === "session.inbox.delivery.changed") {
+                const inboxID = evt?.data?.inboxID
+                const delivery = evt?.data?.delivery
+                if (
+                  typeof inboxID === "string" &&
+                  inboxID.length > 0 &&
+                  (delivery === "steer" || delivery === "queue")
+                ) {
+                  return Effect.sync(() => bridge.handleInboxDeliveryChanged(sid, inboxID, delivery))
+                }
+                return Effect.void
+              }
+              if (evt.type === "session.inbox.delivered") {
+                const inboxID = evt?.data?.inboxID
+                if (typeof inboxID === "string" && inboxID.length > 0) {
+                  return Effect.sync(() => bridge.handleInboxDelivered(sid, inboxID))
+                }
+                return Effect.void
+              }
+              if (evt.type === "session.inbox.cancelled") {
+                const inboxID = evt?.data?.inboxID
+                if (typeof inboxID === "string" && inboxID.length > 0) {
+                  return Effect.sync(() => bridge.handleInboxCancelled(sid, inboxID))
+                }
+                return Effect.void
+              }
+              if (evt.type === "session.revert.staged") {
+                return Effect.sync(() => bridge.markRevertStaged(sid))
+              }
+              if (evt.type === "session.revert.cleared") {
+                return Effect.sync(() => bridge.clearRevertStaged(sid))
+              }
+              if (evt.type === "session.tool.success") {
+                const toolCallId = evt?.data?.id
+                const answers = evt?.data?.metadata?.answers
+                if (typeof toolCallId === "string" && Array.isArray(answers)) {
+                  return Effect.sync(() => bridge.recordQuestionToolAnswers(sid, toolCallId, answers))
+                }
+                return Effect.void
+              }
+              return Effect.promise(async () => {
+                await bridge.handleInterrupt(
+                  sid,
+                  evt.type === "session.execution.interrupted"
+                    ? "Interrupted by user"
+                    : "Session execution failed",
+                )
+              })
+            }),
+            Effect.catch(() => Effect.void),
+          ),
+      )
+
+      yield* Effect.logInfo("Antigravity ACP plugin loaded", {
+        directory: ctx.location.directory,
+        models: bridge.getModels().length,
+      })
+    }).pipe(Effect.orDie),
+})

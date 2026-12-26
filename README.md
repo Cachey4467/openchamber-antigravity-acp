@@ -1,0 +1,156 @@
+# openchamber-antigravity-acp
+
+[![CI](https://github.com/Cachey4467/openchamber-antigravity-acp/actions/workflows/ci.yml/badge.svg)](https://github.com/Cachey4467/openchamber-antigravity-acp/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+
+First-class **Antigravity (`agy acp`)** provider plugin for **[OpenChamber](https://github.com/openchamber/openchamber)** and **OpenCode v2** (Web, Desktop, TUI, and remote headless servers).
+
+Built on Google's official local `agy acp --stdio --process-per-session` Agent Client Protocol server with **Thin ACP** compliance (zero outer system-prompt injection, zero tool-schema prompt pollution), host-adaptive **OpenChamber & OpenCode Code Mode** MCP bridging, mid-turn steering, tiered idle process reclamation, and seamless cross-model handoff.
+
+---
+
+## Terms of Service & Compliance
+
+This plugin drives **only** the official `agy acp` stdio server installed on your machine. It never extracts OAuth tokens from Antigravity storage, never spoofs IDE or HTTP headers, and never replays private Cloud Code endpoints.
+
+- Antigravity Terms: https://antigravity.google/terms
+- Third-party client FAQ: https://antigravity.google/docs/faq#why-cant-i-use-third-party-software-such-as-claude-code-openclaw-or-opencode-with-my-antigravity-login
+- ACP authentication docs: https://antigravity.google/docs/ide/extensions/acp#authentication
+
+### Authentication Methods (`ANTIGRAVITY_ACP_AUTH_METHOD`)
+
+- **`oauth-personal` *(default)*:** Uses your existing local `agy` Google login (`authenticate` with `{ methodId: "oauth-personal" }`). Ambient `GEMINI_API_KEY`, `GOOGLE_API_KEY`, and `GOOGLE_APPLICATION_CREDENTIALS` variables are scrubbed from the child environment so stray API keys never collide with your personal login. Concurrent `oauth-personal` startups are serialized to prevent duplicate browser OAuth prompts.
+- **`oauth-business`:** Google Workspace / Enterprise Antigravity login (`ANTIGRAVITY_ACP_AUTH_METHOD=oauth-business`).
+- **`gemini-api-key`:** Selected automatically when `GEMINI_API_KEY` is set (or via `ANTIGRAVITY_ACP_AUTH_METHOD=gemini-api-key`).
+- **`agent-platform`:** Vertex / Gemini Enterprise Agent Platform (`ANTIGRAVITY_ACP_AUTH_METHOD=agent-platform` with `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION`, and Application Default Credentials).
+
+Every request runs against your real account and shares your quota. You are responsible for complying with Google's Terms of Service and usage policies.
+
+---
+
+## Key Capabilities
+
+### 1. Adaptive OpenChamber + Pure OpenCode Architecture
+
+The plugin runs inside the OpenCode v2 server process (supporting both single-machine local setups and browser/desktop clients connected to a remote OpenCode daemon) and adapts automatically to the active host:
+
+| Capability | Pure OpenCode (TUI / CLI / Desktop) | OpenChamber + OpenCode v2 |
+| :--- | :--- | :--- |
+| **System prompt & tool schemas** | Zero outer prompt injection (`input.system = []`) | Zero outer prompt injection (`input.system = []`) |
+| **Loopback `oc` MCP relay** | Relays `execute` (Code Mode JS) & `subagent` with clean OpenCode-only instructions | Automatically unlocks `openchamber_render` (`openui-lang`), `wait.start` timers, and gated workflow/review tools |
+| **Dynamic session context** | Exposes OpenCode `codemode` & `skills` catalogs via MCP Resources | Bridges `openchamber.*` instruction entries (`pinned`, `memory`, `checkout`, `style`) as `oc://session/openchamber/*` MCP Resources |
+| **Interactive `ask_question`** | Bridges ACP `elicitation/create` to OpenCode `question` tool (falls back cleanly to chat if unavailable) | Renders native interactive single/multi-select & custom-answer question cards |
+| **Interactive `sudo` handling** | Standard ACP / OpenCode shell permissions | Intercepts interactive POSIX `sudo` on Linux/macOS and routes through OpenChamber's private `openchamber_secret` (`SUDO_ASKPASS`) card without TTY hangs |
+
+### 2. Mid-Turn Steering (Step-Yield) & Background Native Tool Isolation
+
+- **Responsive user steering:** Sending a steering message while an ACP model is thinking or streaming cancels the active generation step cleanly and promotes your new message on the warm ACP session without cold-restarting `agy`.
+- **Foreground tool safety, zero background-task stalls:** Steering waits for in-flight foreground file/shell tools to finish safely, while long-running background native tools (background `run_command`, `IsDaemon`, `invoke_subagent`, `run_workflow`, `schedule`) are automatically promoted to a background tracking set once streaming resumes and settled cleanly before multi-step `oc` MCP relays.
+- **Synthetic wake isolation:** Background timer/task wakeups (`synthetic` messages) queue cleanly without interrupting an active user turn.
+
+### 3. Seamless Cross-Model Switching, Compaction & Revert Hygiene
+
+- **T3-Code-style `create_with_handoff`:** Switch freely between `antigravity-acp/*` models (Gemini, Claude, GPT variants) and non-ACP OpenCode providers in the same thread. Returning after non-ACP turns opens a fresh ACP session on the same warm process seeded with a sanitized plain-text `[Historical user/assistant]` transcript (`16k` cap, zero foreign tool/reasoning replay).
+- **Compaction budget & server-context reset:** Bounds flattened multi-message and oversized overflow compaction transcripts strictly within `64k` characters (preserving trailing summary instructions) and automatically soft-resets the stale ACP server conversation on the warm process after compaction completes.
+- **Zero-copy revert by default:** Avoids per-turn `session/fork` SQLite copy overhead by default (reverting cleanly via plain-text handoff), with opt-in native `session/fork` checkpoints via `revertCheckpoints: true` (`ANTIGRAVITY_ACP_REVERT_CHECKPOINTS=1`).
+- **Normalized Gemini & Claude token accounting:** Reconciles cumulative multi-step `session/prompt` usage with live `usage_update.used` active-window occupancy, including Anthropic/Claude exclusive uncached `inputTokens` + `cachedReadTokens` normalization.
+
+### 4. Resource Lifecycle & Fail-Fast Safety
+
+- **Tiered idle `agy acp` process reclamation:** Automatically reclaims idle child processes (default 15m main session TTL, 90s subagent TTL, 3m warmed-unused TTL, bounded global LRU cap) while preserving `acpSessionId` in storage for seamless `session/resume` on the next turn.
+- **Zero orphan processes on daemon shutdown:** Tracks all spawned ACP workers (including background model-discovery and auxiliary compaction processes) with a synchronous parent-exit process-group reaper and `windowsHide: true` on Windows.
+- **Attempt-1 quota circuit breaker:** Halts immediately on `429` / `403` / `RESOURCE_EXHAUSTED` / `PERMISSION_DENIED` without outer OpenCode retry loops and persists a 60-second bucketed cooldown.
+
+---
+
+## Prerequisites
+
+1. **OpenCode v2** `>= 2.3.2` (tested through `2.6.7+`, local or remote server)
+2. **Antigravity CLI (`agy`)** installed and signed in on the machine running the OpenCode server (`agy --version`)
+   - **Remote / headless Linux servers:** Sign in once in a terminal on the server host with `agy` before starting headless sessions (or configure `GEMINI_API_KEY`). If `agy` is installed outside default `PATH`, set `AGY_BIN=/path/to/agy`.
+
+---
+
+## Installation
+
+### Option 1: Install via OpenCode CLI (GitHub)
+
+```bash
+opencode plugin add github:Cachey4467/openchamber-antigravity-acp
+opencode service restart
+```
+
+### Option 2: Clone into OpenCode's Plugin Directory
+
+> **Note:** OpenCode's directory auto-discovery requires a real plugin directory under `plugins/` (top-level directory symlinks are skipped by `dirent.isDirectory()`), or an explicit entry in `opencode.json` `"plugins"`.
+
+```bash
+git clone https://github.com/Cachey4467/openchamber-antigravity-acp ~/.config/opencode/plugins/openchamber-antigravity-acp
+cd ~/.config/opencode/plugins/openchamber-antigravity-acp && bun install
+opencode service restart
+```
+
+If you run a custom `OPENCODE_CONFIG_DIR` (for example `~/.config/opencode-v2`), place the plugin under `$OPENCODE_CONFIG_DIR/plugins/openchamber-antigravity-acp` or register it in `opencode.json` (shown below).
+
+---
+
+## Configuration (OpenChamber, TUI, Desktop & Headless Servers)
+
+Everything works with zero configuration (`defaultMode: "auto"`, `defaultBridge: "codemode"`, raw titles preserved). In environments without the OpenCode Desktop `ACP` composer popover (such as **OpenChamber**, **OpenCode TUI**, or **remote headless servers**), you can configure defaults via `opencode.json` plugin `options` or environment variables:
+
+```json
+{
+  "plugins": [
+    {
+      "package": "openchamber-antigravity-acp",
+      "options": {
+        "defaultMode": "auto",
+        "defaultBridge": "codemode",
+        "titleTranslate": false,
+        "revertCheckpoints": false
+      }
+    }
+  ]
+}
+```
+
+| Plugin Option (`opencode.json`) | Environment Variable | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `defaultMode` | `ANTIGRAVITY_ACP_DEFAULT_MODE` | `"auto"` | Initial ACP approval mode for new sessions: `"auto"`, `"accept-edits"`, `"default"` (alias `"ask"`), or `"plan"`. Automatically downgrades to `"default"`/`"plan"` when restrictive OpenCode/OpenChamber session permissions or read-only agents are active. |
+| `defaultBridge` / `defaultCodeMode` | `ANTIGRAVITY_ACP_DEFAULT_BRIDGE` / `ANTIGRAVITY_ACP_CODE_MODE` | `"codemode"` (`true`) | Set `"pure-acp"` (or `defaultCodeMode: false`) to run 100% native `agy acp` with `mcpServers: []` and zero relayed OpenCode/OpenChamber tools. |
+| `titleTranslate` | `ANTIGRAVITY_ACP_TITLE_TRANSLATE` | `false` | Opt-in dynamic session title & `: subtitle` translation using non-ACP free/title models. Preserves leading `[topic] ` prefixes and prevents duplicate re-naming. |
+| `titleLanguage` | `ANTIGRAVITY_ACP_TITLE_LANGUAGE` | `"Simplified Chinese"` *(when enabled)* | Target language for dynamic title translation (e.g. `"Simplified Chinese"`, `"Japanese"`, `"German"`). Setting `titleLanguage` automatically enables `titleTranslate` unless explicitly set to `false`. |
+| `titleModel` | `ANTIGRAVITY_ACP_TITLE_MODEL` | *(auto free/title agent)* | Optional explicit non-ACP `"provider/model[#variant]"` used when `titleTranslate` is enabled. |
+| `revertCheckpoints` | `ANTIGRAVITY_ACP_REVERT_CHECKPOINTS` | `false` | Set `true` (`1`) to pre-fork native `agy` checkpoints before each turn for instant native fork resume on Undo/Revert (at the cost of extra disk/fork I/O). |
+| *(env only)* | `AGY_BIN` | *(auto-detected)* | Explicit path to the `agy` (`agy.exe`) executable. |
+| *(env only)* | `ANTIGRAVITY_ACP_AUTH_METHOD` | `"oauth-personal"` *(or `"gemini-api-key"` if `GEMINI_API_KEY` set)* | Explicit ACP authentication method: `oauth-personal`, `oauth-business`, `gemini-api-key`, or `agent-platform`. |
+
+### Runtime Controls & RPC Endpoints
+
+- **OpenCode Desktop (2.3.x to 2.5.x):** Click the **`ACP`** pill above the composer to switch Approval Modes, toggle `+ Code Mode` vs `Pure ACP`, or run `/agy-reload` and `/agy-reset`.
+- **OpenChamber / HTTP API:** Drive runtime state programmatically via OpenCode's plugin RPC routes (`POST /api/rpc/antigravity-acp/<method>?directory=<workspace>` with `{"input": ...}`):
+  - `getState` (`{ sessionID }`)
+  - `setMode` (`{ sessionID, mode: "auto" | "accept-edits" | "default" | "plan" }`)
+  - `setCodeMode` (`{ sessionID, codeModeEnabled: boolean }`)
+  - `resetSession` (`{ sessionID }`)
+  - `warmSession` (`{ sessionID? }`)
+  - `reloadModels` (`{}`)
+
+---
+
+## Development & Verification
+
+```bash
+bun install
+bun run typecheck
+bun test
+bun run build
+```
+
+See [CONTRIBUTING.md](./CONTRIBUTING.md) for architectural invariants and [SECURITY.md](./SECURITY.md) for the security model and vulnerability reporting.
+
+## Acknowledgments & License
+
+Originally forked from [system1970/opencode-antigravity-acp](https://github.com/system1970/opencode-antigravity-acp) (`v0.2.2`) and substantially expanded for OpenChamber, cross-platform OpenCode v2 servers, mid-turn steering, interactive elicitation/secret bridging, and long-running daemon reliability.
+
+Released under the [MIT License](./LICENSE) (© 2026 system1970, © 2026 Cachey4467).
