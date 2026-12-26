@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test"
+import fs from "node:fs"
+import path from "node:path"
 import { Effect } from "effect"
 import { resetSharedCatalogForTests } from "../src/catalog-health-store.js"
 import { ACP_PROVIDER_ID } from "../src/history-sanitizer.js"
@@ -427,5 +429,21 @@ describe("v1.1.0 Deep Modules (turn-runtime, session-persistence), Post-Restart 
     expect(retainedKeys.length).toBeLessThanOrEqual(4)
 
     await bridge.disposeAll()
+  })
+
+  test(".github/workflows/ci.yml parses strictly as valid YAML with 3-OS matrix and extension pack check", () => {
+    const ciPath = path.resolve(import.meta.dir, "..", ".github", "workflows", "ci.yml")
+    const raw = fs.readFileSync(ciPath, "utf8")
+    const parsed = Bun.YAML.parse(raw) as any
+    expect(parsed?.name).toBe("CI")
+    expect(parsed?.jobs?.check?.strategy?.matrix?.os).toEqual([
+      "ubuntu-latest",
+      "macos-15-intel",
+      "windows-latest",
+    ])
+    const steps: any[] = parsed?.jobs?.check?.steps ?? []
+    expect(steps.some((st) => typeof st?.run === "string" && st.run.includes("pack-extension"))).toBe(
+      true,
+    )
   })
 })

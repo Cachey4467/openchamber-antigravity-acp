@@ -2,6 +2,11 @@
 
 All notable changes to `openchamber-antigravity-acp` are documented in this file.
 
+## [1.1.1] - 2026-12-27
+
+### CI & Packaging
+- Fixed YAML block scalar syntax in `.github/workflows/ci.yml` for the cross-OS companion extension packaging step and added a strict `Bun.YAML.parse` CI workflow validation test.
+
 ## [1.1.0] - 2026-12-27
 
 ### Architecture & Reliability

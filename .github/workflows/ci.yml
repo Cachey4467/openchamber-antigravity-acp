@@ -21,6 +21,8 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bun run typecheck
       - run: bun run check:extension
-      - run: node ./bin/openchamber-antigravity-acp.mjs pack-extension --out ./ci-pack-smoke.zip --json
-      - run: bun -e "require('node:fs').rmSync('./ci-pack-smoke.zip', { force: true })"
+      - name: Verify companion extension ZIP packaging
+        run: |
+          node ./bin/openchamber-antigravity-acp.mjs pack-extension --out ./ci-pack-smoke.zip --json
+          node -e "require('fs').unlinkSync('./ci-pack-smoke.zip')"
       - run: bun test
