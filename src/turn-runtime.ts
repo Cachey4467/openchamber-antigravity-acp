@@ -56,6 +56,7 @@ export interface ActiveTurn {
   readonly deferredSudoCommands?: Map<string, DeferredSudoCommand>
   readonly deferredMcpWrappers?: Map<string, DeferredMcpWrapper>
   readonly sudoSecretCallIds?: Set<string>
+  readonly elicitationCallIds?: Set<string>
   readonly pendingSudoFollowUpBlocks?: AcpContentBlock[]
   readonly queuedSudoPromotedBlocks?: AcpContentBlock[]
   readonly toolSuccessAnswers?: Map<string, readonly (readonly string[])[]>
@@ -92,6 +93,7 @@ export function createActiveTurn(
     deferredSudoCommands: new Map(),
     deferredMcpWrappers: new Map(),
     sudoSecretCallIds: new Set(),
+    elicitationCallIds: new Set(),
     pendingSudoFollowUpBlocks: [],
     queuedSudoPromotedBlocks: [],
     toolSuccessAnswers: new Map(),
@@ -148,6 +150,7 @@ export function abortAndClearTurnPendingState(
   }
   turn.deferredMcpWrappers?.clear()
   turn.sudoSecretCallIds?.clear()
+  turn.elicitationCallIds?.clear()
   if (turn.pendingSudoFollowUpBlocks) turn.pendingSudoFollowUpBlocks.length = 0
   if (turn.queuedSudoPromotedBlocks) turn.queuedSudoPromotedBlocks.length = 0
   turn.activeSudoRedirects = 0

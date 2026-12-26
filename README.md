@@ -45,7 +45,7 @@ The plugin runs inside the OpenCode v2 server process (supporting both single-ma
 ### 2. Mid-Turn Steering (Step-Yield) & Background Native Tool Isolation
 
 - **Responsive user steering:** Sending a steering message while an ACP model is thinking or streaming cancels the active generation step cleanly and promotes your new message on the warm ACP session without cold-restarting `agy`.
-- **Foreground tool safety, zero background-task stalls:** Steering waits for in-flight foreground file/shell tools to finish safely, while long-running background native tools (background `run_command`, `IsDaemon`, `invoke_subagent`, `run_workflow`, `schedule`) are automatically promoted to a background tracking set once streaming resumes and settled cleanly before multi-step `oc` MCP relays.
+- **Foreground tool safety, zero background-task stalls & causal elicitation ordering:** Steering waits for in-flight foreground file/shell tools, permission checks, and `ask_question` (`elicitation/create`) answers to flush cleanly on the wire before emitting `session/cancel` or promoted continuation prompts, while long-running background native tools (background `run_command`, `IsDaemon`, `invoke_subagent`, `run_workflow`, `schedule`) are automatically promoted to a background tracking set once streaming resumes and settled cleanly before multi-step `oc` MCP relays.
 - **Synthetic wake isolation:** Background timer/task wakeups (`synthetic` messages) queue cleanly without interrupting an active user turn.
 
 ### 3. Seamless Cross-Model Switching, Compaction & Revert Hygiene
@@ -160,7 +160,7 @@ Registered server-side via OpenCode's `command.transform` API, so they work in *
 
 For **OpenChamber `v2.8.0+`** users (both same-host and browser/desktop clients connected to a **remote headless OpenCode server**), this repository is **directly installable as a zero-dependency OpenChamber extension**:
 
-1. **1-Click Git Install (Recommended):** Open OpenChamber **Settings -> Extensions -> Install from Git URL**, paste `https://github.com/Cachey4467/openchamber-antigravity-acp`, and approve the `service` (`agy`) capability (or upload `openchamber-acp-status-v1.4.0.zip` from GitHub Releases / **Add folder** `extensions/openchamber-acp-status`).
+1. **1-Click Git Install (Recommended):** Open OpenChamber **Settings -> Extensions -> Install from Git URL**, paste `https://github.com/Cachey4467/openchamber-antigravity-acp`, and approve the `service` (`agy`) capability (or upload `openchamber-acp-status-v1.5.0.zip` from GitHub Releases / **Add folder** `extensions/openchamber-acp-status`).
 2. **Automatic visual integration:**
    - Adds a theme-adaptive vector brand icon (`providerLogos`) for all `antigravity-acp/*` models across the model picker, chat headers, session rows, and Usage cards.
    - Registers a native **OpenChamber Usage Provider** (`provides: ["quota"]`) powering the header quota meter, **Settings -> Usage -> Antigravity ACP**, Desktop tray, and Mobile usage view via official `agy usage --json`.

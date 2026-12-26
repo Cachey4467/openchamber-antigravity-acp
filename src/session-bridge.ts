@@ -65,11 +65,7 @@ import {
   CatalogAndHealthStore,
   resetSharedCatalogForTests,
 } from "./catalog-health-store.js"
-import {
-  buildElicitationAnswerContent,
-  parseElicitationQuestions,
-  parseQuestionToolResultText,
-} from "./elicitation-bridge.js"
+import { SessionInteractionController } from "./interaction-controller.js"
 import {
   ACP_PROVIDER_ID,
   API_ERROR_ABORT_PATTERN,
@@ -112,7 +108,6 @@ import {
   finishBackgroundNativeToolParts,
   finishTurnControllerWithError,
   finishUnconfirmedNativeToolParts,
-  formatSudoSecretFollowUpBlock,
   isSteerYieldBlocked,
   type ActiveTurn,
   type PendingInboxEntry,
@@ -127,11 +122,7 @@ import {
   MAX_IDLE_SESSIONS,
   type WarmSpare,
 } from "./worker-pool.js"
-import {
-  SUDO_SECRET_ENV,
-  parseSudoSecretCommand,
-  type ParsedSudoSecretCommand,
-} from "./sudo-secret.js"
+import { parseSudoSecretCommand } from "./sudo-secret.js"
 import type { AcpDiagnosticsReport, AcpQuotaUsage } from "./rpc.js"
 
 export {
@@ -307,6 +298,7 @@ export class SessionBridgeManager {
   private readonly persistence: SessionPersistenceStore
   private readonly auxiliaryRunner: AuxiliaryRequestRunner
   private readonly workerPool: AcpWorkerPool<BridgeSession>
+  private readonly interactions: SessionInteractionController<BridgeSession>
   private sessions = new Map<string, BridgeSession>()
   private onStateChanged?: (sessionID: string) => void
   private createProcFn: (options: AcpProcessOptions) => AcpProcess
@@ -423,6 +415,28 @@ export class SessionBridgeManager {
       options?.promptInactivityTimeoutMs ??
         parseOptionalTimeoutOption(pluginOpts?.promptInactivityTimeoutMs),
     )
+    this.interactions = new SessionInteractionController<BridgeSession>({
+      platform: this.platform,
+      settlingPromptTimeoutMs: SETTLING_PROMPT_TIMEOUT_MS,
+      isDisposed: () => this.disposed,
+      assertPermission: (input) =>
+        Effect.runPromise(
+          this.ctx.permission.assert({
+            sessionID: input.sessionID as any,
+            agent: input.agent as any,
+            action: input.action as any,
+            resources: input.resources,
+            metadata: input.metadata,
+          }),
+        ),
+      scheduleFlushToolCalls: (s, turn) => this.scheduleFlushToolCalls(s, turn),
+      attachTurnPromptLifecycle: (s, turn, proc, acpSessionId, modelID, pending) =>
+        this.attachTurnPromptLifecycle(s, turn, proc, acpSessionId, modelID, pending),
+      requestSteerYield: (s, turn) => this.requestSteerYield(s, turn),
+      dispatchPromotedContinuationSteer: (s, turn, blocks) =>
+        this.dispatchPromotedContinuationSteer(s, turn, blocks),
+      finalizeTurnStop: (s, turn) => this.finalizeTurnStop(s, turn),
+    })
     this.workerPool = new AcpWorkerPool<BridgeSession>({
       defaultCwd,
       promptInactivityTimeoutMs: this.promptInactivityTimeoutMs,
@@ -705,52 +719,11 @@ export class SessionBridgeManager {
   }
 
   private resolveEffectiveMode(s: BridgeSession, explicitAgent?: string): AcpMode {
-    const agent = explicitAgent || s.selectedAgent || s.contextSnapshot?.agent || "build"
-    const hasRestrictivePerms = hasRestrictiveSessionPermissions(s.sessionPermissions)
-    if (hasRestrictivePerms) {
-      // Respect OpenCode/OpenChamber restrictive rulesets (e.g. safety/ask mode,
-      // readOnly workflows, DREAM_PERMISSIONS) by keeping ACP in `default` (or
-      // `plan` when edits are explicitly denied) so native tools route through
-      // `session/request_permission` -> `ctx.permission.assert`.
-      if (s.mode === "plan" || isReadOnlyAgent(agent)) return "plan"
-      const deniesEdit = s.sessionPermissions?.some(
-        (r) =>
-          r &&
-          r.effect === "deny" &&
-          (r.action === "edit" || r.action === "*") &&
-          (r.resource === "*" || r.resource === undefined),
-      )
-      return deniesEdit ? "plan" : "default"
-    }
-    if (s.userPinnedMode) {
-      return s.mode
-    }
-    if (isReadOnlyAgent(agent)) {
-      return "plan"
-    }
-    return s.mode
+    return this.interactions.resolveEffectiveMode(s, explicitAgent)
   }
 
-  /**
-   * Resolves the ACP mode sent on the wire to `agy acp` via `session/set_mode`.
-   *
-   * In `"auto"` mode, `agy acp` 1.6+ auto-approves commands its internal
-   * classifier considers read-only/safe (such as `sudo stat` or `sudo cat`)
-   * even with `BypassSandbox: true`, without ever emitting
-   * `session/request_permission` (leaving `sudo` hung waiting for a TTY
-   * password). When `openchamber_secret` redirection is active, sending
-   * `"accept-edits"` on the wire keeps workspace file edits zero-roundtrip
-   * inside `agy acp` while routing shell commands through
-   * `handlePermissionRequest`: interactive `sudo` redirects to the private
-   * OpenChamber secret card, and all other commands still auto-approve locally
-   * because `resolveEffectiveMode(s)` remains `"auto"`.
-   */
   private resolveWireAcpMode(s: BridgeSession, explicitAgent?: string): AcpMode {
-    const effective = this.resolveEffectiveMode(s, explicitAgent)
-    if (effective === "auto" && this.canRedirectSudoToSecret(s, explicitAgent, effective) !== undefined) {
-      return "accept-edits"
-    }
-    return effective
+    return this.interactions.resolveWireAcpMode(s, explicitAgent)
   }
 
   handleSessionPermissionsUpdated(sessionID: string, permissions: readonly any[]): void {
@@ -2099,91 +2072,11 @@ export class SessionBridgeManager {
     this.notifyChanged(s.sessionID)
   }
 
-  private async handlePermissionRequest(
+  private handlePermissionRequest(
     s: BridgeSession,
     params: AcpPermissionRequestParams,
   ): Promise<AcpPermissionOutcome> {
-    const opts = params.options ?? []
-    const allowOpt =
-      opts.find(
-        (o) =>
-          o.kind === "allow_once" ||
-          o.kind === "allow_always" ||
-          o.optionId.includes("allow"),
-      ) ?? opts[0]
-    const denyOpt = opts.find(
-      (o) => o.kind === "reject_once" || o.kind === "reject_always" || o.optionId.includes("deny"),
-    )
-
-    const toolName = String(params.toolCall?.name ?? params.toolCall?.kind ?? "unknown")
-    // Always allow the internal MCP relay inside ACP (both eager `mcp_oc_*`
-    // and lazy `call_mcp_tool` / `list_resources` / `read_resource` targeting `"oc"`):
-    // OpenCode itself enforces real permissions when running relayed tools.
-    if (isRelayedOcToolCall(toolName, params.toolCall?.rawInput)) {
-      return allowOpt
-        ? { outcome: "selected", optionId: allowOpt.optionId }
-        : { outcome: "cancelled" }
-    }
-
-    const agent = s.selectedAgent || s.contextSnapshot?.agent || "build"
-    const effectiveMode = this.resolveEffectiveMode(s, agent)
-    const action = mapAgyToolToOpenCodePermissionAction(toolName, params.toolCall?.kind)
-
-    if (action === "shell") {
-      const secretMcpName = this.canRedirectSudoToSecret(s, agent, effectiveMode)
-      const parsedSudo = secretMcpName ? parseSudoSecretCommand(params.toolCall?.rawInput) : undefined
-      if (secretMcpName && parsedSudo && (await this.redirectSudoToSecretCard(s, params, parsedSudo, secretMcpName))) {
-        return { outcome: "cancelled" }
-      }
-    }
-
-    if (effectiveMode === "auto") {
-      return allowOpt
-        ? { outcome: "selected", optionId: allowOpt.optionId }
-        : { outcome: "cancelled" }
-    }
-
-    const title = String(params.toolCall?.title ?? toolName)
-    const resources = extractPermissionResources(params.toolCall, title)
-
-    const turn = s.activeTurn
-    if (turn) turn.activePermissions = (turn.activePermissions ?? 0) + 1
-    try {
-      await Effect.runPromise(
-        this.ctx.permission.assert({
-          sessionID: s.sessionID as any,
-          agent: agent as any,
-          action,
-          resources,
-          metadata: {
-            tool: toolName,
-            kind: params.toolCall?.kind,
-            title,
-            rawInput: params.toolCall?.rawInput,
-          },
-        }),
-      )
-      return allowOpt
-        ? { outcome: "selected", optionId: allowOpt.optionId }
-        : { outcome: "cancelled" }
-    } catch {
-      return denyOpt
-        ? { outcome: "selected", optionId: denyOpt.optionId }
-        : { outcome: "cancelled" }
-    } finally {
-      if (turn) {
-        turn.activePermissions = Math.max(0, (turn.activePermissions ?? 1) - 1)
-        if (turn.activePermissions === 0 && turn.pendingSteerYield) {
-          // Defer to a microtask so the JSON-RPC permission response is written
-          // to `agy acp` before any `session/cancel` notification is sent.
-          queueMicrotask(() => {
-            if (turn.pendingSteerYield) {
-              this.requestSteerYield(s, turn)
-            }
-          })
-        }
-      }
-    }
+    return this.interactions.handlePermissionRequest(s, params)
   }
 
   private canRedirectSudoToSecret(
@@ -2191,33 +2084,7 @@ export class SessionBridgeManager {
     explicitAgent?: string,
     explicitEffectiveMode?: AcpMode,
   ): string | undefined {
-    if (this.platform === "win32" || this.disposed || !s.codeModeEnabled || !s.contextSnapshot) {
-      return undefined
-    }
-    const agent = explicitAgent || s.selectedAgent || s.contextSnapshot.agent || "build"
-    if (isReadOnlyAgent(agent)) return undefined
-    const effectiveMode = explicitEffectiveMode ?? this.resolveEffectiveMode(s, agent)
-    if (effectiveMode === "plan") return undefined
-
-    if (Array.isArray(s.sessionPermissions)) {
-      const denied = s.sessionPermissions.some(
-        (rule) =>
-          rule &&
-          rule.effect === "deny" &&
-          (rule.action === "shell" || rule.action === "openchamber_secret" || rule.action === "*") &&
-          (rule.resource === "*" || rule.resource === undefined),
-      )
-      if (denied) return undefined
-    }
-
-    const entry = [...s.contextSnapshot.mcpSafeToOriginal.entries()].find(
-      ([, original]) => original === "openchamber_secret",
-    )
-    return entry?.[0]
-  }
-
-  private formatSudoSecretFollowUpBlock(command: string, res: McpCallToolResult): AcpContentBlock {
-    return formatSudoSecretFollowUpBlock(command, res)
+    return this.interactions.canRedirectSudoToSecret(s, explicitAgent, explicitEffectiveMode)
   }
 
   private attachTurnPromptLifecycle(
@@ -2337,271 +2204,23 @@ export class SessionBridgeManager {
       })
   }
 
-  private async runSudoFollowUpPrompt(
-    s: BridgeSession,
-    turn: ActiveTurn,
-    barrier: Promise<AcpPromptResult>,
-    releaseBarrier: () => void,
-    promptsToSettle: readonly Promise<AcpPromptResult>[],
-  ): Promise<void> {
-    try {
-      // Wait for the next macrotask turn so the entire async return chain
-      // (`redirectSudoToSecretCard` -> `handlePermissionRequest` ->
-      // `AcpProcess.handleServerRequest` writing the permission response)
-      // drains completely before `notifyCancel` is sent.
-      await new Promise<void>((resolve) => setTimeout(resolve, 0))
-      const proc = s.proc
-      const acpSessionId = s.acpSessionId
-      if (
-        this.disposed ||
-        turn.interrupted ||
-        turn.abortedOnApiError ||
-        s.activeTurn !== turn ||
-        !proc ||
-        proc.isClosed ||
-        !acpSessionId
-      ) {
-        return
-      }
-
-      try {
-        proc.notifyCancel(acpSessionId)
-      } catch {}
-
-      if (promptsToSettle.length > 0) {
-        let timer: ReturnType<typeof setTimeout> | undefined
-        await Promise.race([
-          Promise.allSettled(promptsToSettle),
-          new Promise<void>((resolve) => {
-            timer = setTimeout(resolve, SETTLING_PROMPT_TIMEOUT_MS)
-          }),
-        ])
-        if (timer) clearTimeout(timer)
-        for (const stale of promptsToSettle) {
-          turn.inFlightPrompts?.delete(stale)
-        }
-      }
-
-      if (
-        this.disposed ||
-        turn.interrupted ||
-        turn.abortedOnApiError ||
-        s.activeTurn !== turn ||
-        !s.proc ||
-        s.proc.isClosed ||
-        !s.acpSessionId
-      ) {
-        return
-      }
-
-      turn.cancellingForSudoFollowUp = false
-      turn.suppressUpdatesForSudoCancel = false
-
-      const blocks: AcpContentBlock[] = [
-        ...(turn.pendingSudoFollowUpBlocks ?? []),
-        ...(turn.queuedSudoPromotedBlocks ?? []),
-      ]
-      if (turn.pendingSudoFollowUpBlocks) turn.pendingSudoFollowUpBlocks.length = 0
-      if (turn.queuedSudoPromotedBlocks) turn.queuedSudoPromotedBlocks.length = 0
-
-      if (blocks.length === 0) {
-        return
-      }
-
-      const followUp = s.proc.prompt(s.acpSessionId, blocks)
-      this.attachTurnPromptLifecycle(
-        s,
-        turn,
-        s.proc,
-        s.acpSessionId,
-        s.lastModelId ?? "",
-        followUp,
-      )
-      if (turn.pendingSteerYield) {
-        this.requestSteerYield(s, turn)
-      }
-    } finally {
-      turn.inFlightPrompts?.delete(barrier)
-      releaseBarrier()
-      if (
-        !this.disposed &&
-        !turn.interrupted &&
-        !turn.abortedOnApiError &&
-        s.activeTurn === turn &&
-        (turn.inFlightPrompts?.size ?? 0) === 0 &&
-        turn.dispatchedCallIds.size === 0 &&
-        turn.pendingMcpCalls.size === 0 &&
-        turn.controller
-      ) {
-        turn.cancellingForSudoFollowUp = false
-        turn.suppressUpdatesForSudoCancel = false
-        turn.promptSettled = true
-        this.finalizeTurnStop(s, turn)
-      }
-    }
-  }
-
-  private async redirectSudoToSecretCard(
-    s: BridgeSession,
-    params: AcpPermissionRequestParams,
-    parsedSudo: ParsedSudoSecretCommand,
-    secretMcpName: string,
-  ): Promise<boolean> {
-    const turn = s.activeTurn
-    if (
-      !turn ||
-      turn.abortedOnApiError ||
-      turn.interrupted ||
-      turn.yieldingForSteer ||
-      this.disposed
-    ) {
-      return false
-    }
-
-    const nativeCallId = String(params.toolCall?.toolCallId ?? "")
-    if (nativeCallId) {
-      turn.deferredSudoCommands?.delete(nativeCallId)
-      const nativeToolName =
-        turn.activeNativeTools.get(nativeCallId) ?? turn.backgroundNativeTools?.get(nativeCallId)
-      if (nativeToolName) {
-        turn.activeNativeTools.delete(nativeCallId)
-        turn.backgroundNativeTools?.delete(nativeCallId)
-      }
-      turn.relayedUpdateIds.add(nativeCallId)
-      if (nativeToolName) {
-        this.emitPart(turn, {
-          type: "tool-result",
-          toolCallId: nativeCallId,
-          toolName: nativeToolName,
-          result: {
-            status: "redirected_to_openchamber_secret",
-            message: "Redirected Linux sudo command to the OpenChamber private secret card.",
-          },
-          isError: false,
-          providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
-        })
-      }
-    }
-
-    turn.activePermissions = (turn.activePermissions ?? 0) + 1
-    turn.activeSudoRedirects = (turn.activeSudoRedirects ?? 0) + 1
-    const toolCallId = `acp_sudo_secret_${++turn.partSeq}_${Math.random().toString(36).slice(2, 8)}`
-    turn.sudoSecretCallIds?.add(toolCallId)
-
-    let res: McpCallToolResult
-    try {
-      res = await new Promise<McpCallToolResult>((resolve) => {
-        const entry: PendingMcpCall = {
-          toolCallId,
-          mcpName: secretMcpName,
-          openCodeToolName: "openchamber_secret",
-          args: parsedSudo.request,
-          emittedToOpenCode: false,
-          resolved: false,
-          resolve,
-        }
-        turn.pendingMcpCalls.set(toolCallId, entry)
-        this.scheduleFlushToolCalls(s, turn)
-      })
-    } finally {
-      turn.sudoSecretCallIds?.delete(toolCallId)
-      turn.activePermissions = Math.max(0, (turn.activePermissions ?? 1) - 1)
-      turn.activeSudoRedirects = Math.max(0, (turn.activeSudoRedirects ?? 1) - 1)
-    }
-
-    if (turn.interrupted || turn.abortedOnApiError || this.disposed || s.activeTurn !== turn) {
-      return true
-    }
-
-    turn.pendingSudoFollowUpBlocks?.push(this.formatSudoSecretFollowUpBlock(parsedSudo.command, res))
-
-    if ((turn.activeSudoRedirects ?? 0) === 0) {
-      let releaseBarrier!: () => void
-      const barrier = new Promise<AcpPromptResult>((resolve) => {
-        releaseBarrier = () => resolve({})
-      })
-      const promptsToSettle = [...(turn.inFlightPrompts ?? [])]
-      turn.inFlightPrompts?.add(barrier)
-      turn.cancellingForSudoFollowUp = true
-      turn.suppressUpdatesForSudoCancel = true
-      void this.runSudoFollowUpPrompt(s, turn, barrier, releaseBarrier, promptsToSettle)
-    }
-
-    return true
-  }
-
   recordQuestionToolAnswers(
     sessionID: string,
     toolCallId: string,
     answers: readonly unknown[],
   ): void {
-    const turn = this.sessions.get(sessionID)?.activeTurn
-    if (!turn || !turn.pendingMcpCalls.has(toolCallId)) return
-    const normalized: string[][] = answers.map((entry) =>
-      Array.isArray(entry) ? entry.map((v) => String(v)) : [],
+    this.interactions.recordQuestionToolAnswers(
+      this.sessions.get(sessionID),
+      toolCallId,
+      answers,
     )
-    turn.toolSuccessAnswers?.set(toolCallId, normalized)
   }
 
-  private async handleElicitationCreate(
+  private handleElicitationCreate(
     s: BridgeSession,
     params: AcpElicitationCreateParams,
   ): Promise<AcpElicitationOutcome> {
-    const turn = s.activeTurn
-    if (!turn || turn.abortedOnApiError || turn.interrupted || turn.yieldingForSteer || this.disposed) {
-      return { action: "cancel" }
-    }
-    if (!s.codeModeEnabled || !s.contextSnapshot?.tools || !("question" in s.contextSnapshot.tools)) {
-      throw new Error("OpenCode question tool is unavailable in this session")
-    }
-    const parsed = parseElicitationQuestions(params)
-    if (!parsed) {
-      throw new Error("Unsupported ACP elicitation schema")
-    }
-
-    if (params.toolCallId) {
-      turn.deferredAskQuestions?.delete(params.toolCallId)
-      turn.relayedUpdateIds.add(params.toolCallId)
-    }
-
-    const toolCallId = `acp_elicit_${++turn.partSeq}_${Math.random().toString(36).slice(2, 8)}`
-    const args = { questions: parsed.map((q) => q.prompt) }
-
-    const res = await new Promise<McpCallToolResult>((resolve) => {
-      const entry: PendingMcpCall = {
-        toolCallId,
-        mcpName: "question",
-        openCodeToolName: "question",
-        args,
-        emittedToOpenCode: false,
-        resolved: false,
-        resolve,
-      }
-      turn.pendingMcpCalls.set(toolCallId, entry)
-      this.scheduleFlushToolCalls(s, turn)
-    })
-
-    const structuredAnswers = turn.toolSuccessAnswers?.get(toolCallId)
-    turn.toolSuccessAnswers?.delete(toolCallId)
-
-    if (turn.interrupted || turn.abortedOnApiError || this.disposed || s.activeTurn !== turn) {
-      return { action: "cancel" }
-    }
-
-    const resultText = res.content
-      .map((c) => (c?.type === "text" && typeof c.text === "string" ? c.text : ""))
-      .filter(Boolean)
-      .join("\n")
-
-    if (res.isError) {
-      throw new Error(resultText || "OpenCode question tool failed")
-    }
-
-    const answers = structuredAnswers ?? parseQuestionToolResultText(resultText, parsed)
-    return {
-      action: "accept",
-      content: buildElicitationAnswerContent(parsed, answers),
-    }
+    return this.interactions.handleElicitationCreate(s, params)
   }
 
   private async handleIncomingMcpCall(
@@ -3387,6 +3006,9 @@ export class SessionBridgeManager {
             const hadSudoSecretCall = [...dispatchedSnapshot].some((id) =>
               existingTurn.sudoSecretCallIds?.has(id),
             )
+            const hadElicitationCall = [...dispatchedSnapshot].some((id) =>
+              existingTurn.elicitationCallIds?.has(id),
+            )
             const promotedUserBlocks = extractUserBlocksAfterToolResults(
               options.prompt,
               dispatchedSnapshot,
@@ -3434,6 +3056,12 @@ export class SessionBridgeManager {
                 if (promotedUserBlocks.length > 0) {
                   existingTurn.queuedSudoPromotedBlocks?.push(...promotedUserBlocks)
                 }
+              } else if (hadElicitationCall && promotedUserBlocks.length > 0 && !existingTurn.promptSettled) {
+                bridge.interactions.dispatchPromotedPostElicitationSteer(
+                  s,
+                  existingTurn,
+                  promotedUserBlocks,
+                )
               } else if (promotedUserBlocks.length > 0 && !existingTurn.promptSettled) {
                 bridge.dispatchPromotedContinuationSteer(s, existingTurn, promotedUserBlocks)
               } else if (existingTurn.pendingSteerYield) {

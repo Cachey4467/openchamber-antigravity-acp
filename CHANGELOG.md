@@ -2,6 +2,12 @@
 
 All notable changes to `openchamber-antigravity-acp` are documented in this file.
 
+## [1.5.0] - 2026-12-27
+
+### Interactive Gate Deep Module & Causal Post-Elicitation Steer Ordering
+- **`SessionInteractionController` Deep-Module Extraction (`src/interaction-controller.ts`, `src/session-bridge.ts`)**: Isolated approval/wire-mode reconciliation (`resolveEffectiveMode`, `resolveWireAcpMode`), `session/request_permission` assertion, POSIX `SUDO_ASKPASS` `openchamber_secret` redirection with sequential follow-up prompt recovery, and `elicitation/create` (`ask_question`) bridging out of `src/session-bridge.ts` (-372 net lines, down to 3,484 lines).
+- **Causal Wire-Order Protection for Post-Elicitation Steering (`src/interaction-controller.ts`, `src/turn-runtime.ts`)**: Held `turn.activePermissions` and `turn.elicitationCallIds` across `elicitation/create` user waits and deferred post-elicitation `session/cancel` step-yields and promoted continuation `session/prompt` dispatches past the JSON-RPC response flush, ensuring `agy acp` never receives a steering cancel/prompt frame before the user's submitted `ask_question` answer is written on the wire.
+
 ## [1.4.0] - 2026-12-27
 
 ### Worker Pool Deep Module & Draft First-Turn Latency
