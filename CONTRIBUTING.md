@@ -28,6 +28,8 @@
 
 - `src/index.ts` & `src/rpc.ts`: OpenCode plugin entry, `/agy-*` server-side slash commands, post-builtin `model.transform` 1M context restoration, fault-isolated event subscriptions, and `AcpRpc` schema.
 - `src/session-bridge.ts`: Core ACP turn streaming, mid-turn step-yield steering, background native tool tracking, cross-model handoff, lock recovery, and tiered idle process/heap reclamation.
+- `src/turn-runtime.ts`: Active turn state container, unified pending `oc` MCP call/deferred tool cleanup (`abortAndClearTurnPendingState`), stream part framing, background native tool settlement, and `SUDO_ASKPASS` follow-up formatting.
+- `src/session-persistence.ts`: Storage persistence for ACP session IDs, committed assistant turn counts (post-restart Undo/Revert truncation detection), bounded `session/fork` revert checkpoints, and race-guarded title/subtitle translation state.
 - `src/bridge-policy.ts`: Pure policy helpers for native tool shadowing, lazy `oc` MCP wrapper detection, permission mapping, host-adaptive MCP instructions, and Gemini/Claude token usage normalization.
 - `src/elicitation-bridge.ts`: Pure ACP `elicitation/create` schema parser and multi-select answer disambiguator for OpenCode's `question` tool.
 - `src/catalog-health-store.ts`: Shared model catalog cache, dynamic `usage_update.size` learning, bucketed circuit breakers, and zero-PII `AcpDiagnosticsReport` builder.

@@ -2,6 +2,14 @@
 
 All notable changes to `openchamber-antigravity-acp` are documented in this file.
 
+## [1.1.0] - 2026-12-27
+
+### Architecture & Reliability
+- **Deep-Module Extraction (`src/turn-runtime.ts` & `src/session-persistence.ts`)**: Extracted active turn streaming primitives, unified pending `oc` MCP / deferred tool cleanup (`abortAndClearTurnPendingState`, eliminating 5 duplicated cleanup paths in `src/session-bridge.ts`), and centralized `ctx.storage` persistence for ACP session IDs, committed turn counts, `session/fork` revert checkpoints, and title/subtitle translation state.
+- **Post-Restart & Post-Eviction Undo/Revert Detection**: Persists committed ACP assistant turn counts (`antigravity-acp:turn-count:<sessionID>`) across OpenCode daemon restarts and cold-session evictions so prompt truncation from Undo/Revert is deterministically detected instead of resuming an un-reverted upstream `agy` conversation.
+- **3-Tier LRU Cold-Session Pruning**: Refreshes main session recency on turns (`touchSessionLru`) and evicts empty probe shells and subagent cold sessions ahead of active main user threads.
+- **Cross-OS CI Extension Packaging Check**: Added cross-platform `pack-extension` verification across Linux, macOS, and Windows in GitHub Actions CI and aligned companion extension settings descriptions.
+
 ## [1.0.0] - 2026-12-27
 
 ### Hardening & Security

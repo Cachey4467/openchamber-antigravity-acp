@@ -92,11 +92,30 @@ import {
 import {
   DynamicTitleTranslator,
   clearAutoDerivedTitle,
-  composeSessionTitle,
-  extractPrimaryTitleBody,
-  isReplaceableSessionTitle,
   type DynamicTitleTranslatorOptions,
 } from "./title-translator.js"
+import {
+  MAX_REVERT_CHECKPOINTS,
+  SessionPersistenceStore,
+  type RevertCheckpoint,
+} from "./session-persistence.js"
+import {
+  abortAndClearTurnPendingState,
+  closeOpenTurnBlocks,
+  createActiveTurn,
+  createImmediateLocalStatusStream,
+  detachTurnController,
+  emitNativeToolCallParts,
+  emitTurnPart,
+  finishBackgroundNativeToolParts,
+  finishTurnControllerWithError,
+  finishUnconfirmedNativeToolParts,
+  formatSudoSecretFollowUpBlock,
+  isSteerYieldBlocked,
+  type ActiveTurn,
+  type PendingInboxEntry,
+  type PendingMcpCall,
+} from "./turn-runtime.js"
 import {
   SUDO_SECRET_ENV,
   parseSudoSecretCommand,
@@ -106,6 +125,7 @@ import type { AcpDiagnosticsReport, AcpQuotaUsage } from "./rpc.js"
 
 export {
   ACP_DEFAULT_CONTEXT_LIMIT,
+  MAX_REVERT_CHECKPOINTS,
   extractMcpWrapperServerName,
   extractPermissionResources,
   hasRestrictiveSessionPermissions,
@@ -120,6 +140,7 @@ export {
   resetSharedCatalogForTests,
   type AcpMode,
   type QuotaBucket,
+  type RevertCheckpoint,
 }
 
 class PluginDisposedError extends Error {
@@ -168,77 +189,6 @@ export interface SessionPublicState {
   readonly relayedToolCount: number
   readonly lastError: string | null
   readonly cooldownUntil: number | null
-}
-
-interface PendingMcpCall {
-  readonly toolCallId: string
-  readonly mcpName: string
-  readonly openCodeToolName: string
-  readonly args: unknown
-  emittedToOpenCode: boolean
-  resolved: boolean
-  readonly resolve: (res: McpCallToolResult) => void
-  abortCleanup?: () => void
-}
-
-interface DeferredAskQuestion {
-  readonly displayName: string
-  status: string
-  readonly rawInput: unknown
-}
-
-interface DeferredSudoCommand {
-  readonly displayName: string
-  status: string
-  rawInput: unknown
-}
-
-interface DeferredMcpWrapper {
-  readonly name: string
-  readonly displayName: string
-  status: string
-  rawInput: unknown
-}
-
-interface PendingInboxEntry {
-  readonly id: string
-  readonly type: string
-  delivery: "steer" | "queue"
-}
-
-interface ActiveTurn {
-  controller?: ReadableStreamDefaultController<LanguageModelV3StreamPart>
-  controllerCleanup?: () => void
-  readonly bufferedParts: LanguageModelV3StreamPart[]
-  openTextId?: string
-  openReasoningId?: string
-  partSeq: number
-  readonly activeNativeTools: Map<string, string>
-  readonly backgroundNativeTools?: Map<string, string>
-  readonly deferredAskQuestions?: Map<string, DeferredAskQuestion>
-  readonly deferredSudoCommands?: Map<string, DeferredSudoCommand>
-  readonly deferredMcpWrappers?: Map<string, DeferredMcpWrapper>
-  readonly sudoSecretCallIds?: Set<string>
-  readonly pendingSudoFollowUpBlocks?: AcpContentBlock[]
-  readonly queuedSudoPromotedBlocks?: AcpContentBlock[]
-  readonly toolSuccessAnswers?: Map<string, readonly (readonly string[])[]>
-  readonly relayedUpdateIds: Set<string>
-  readonly pendingMcpCalls: Map<string, PendingMcpCall>
-  readonly dispatchedCallIds: Set<string>
-  readonly inFlightPrompts?: Set<Promise<AcpPromptResult>>
-  activePermissions?: number
-  activeSudoRedirects?: number
-  cancellingForSudoFollowUp?: boolean
-  suppressUpdatesForSudoCancel?: boolean
-  pendingSteerYield?: boolean
-  yieldingForSteer?: boolean
-  flushTimer?: ReturnType<typeof setTimeout>
-  promptSettled: boolean
-  recoveredFromLock?: boolean
-  abortedOnApiError?: boolean
-  interrupted?: boolean
-  promptResult?: AcpPromptResult
-  promptError?: Error
 }
 
 interface BridgeSession {
@@ -307,14 +257,9 @@ interface BridgeSession {
   pendingRevertSync?: boolean
   pendingCompactionReset?: boolean
   lastSeenAcpAssistantCount?: number
+  turnCountLoaded?: boolean
   revertCheckpoints?: RevertCheckpoint[]
   checkpointsLoaded?: boolean
-}
-
-export interface RevertCheckpoint {
-  readonly fingerprint: string
-  readonly acpSessionId: string
-  readonly createdAt: number
 }
 
 interface WarmSpare {
@@ -322,12 +267,6 @@ interface WarmSpare {
   cwd: string
   holder: { owner?: BridgeSession }
 }
-
-const STORAGE_KEY_PREFIX = "antigravity-acp:session:"
-const CHECKPOINTS_STORAGE_KEY_PREFIX = "antigravity-acp:checkpoints:"
-const TITLE_SUBTITLE_STORAGE_KEY_PREFIX = "antigravity-acp:title-subtitle:"
-const TITLE_STATE_STORAGE_KEY_PREFIX = "antigravity-acp:title-state:"
-export const MAX_REVERT_CHECKPOINTS = 6
 
 /**
  * Upper bound on idle pre-warmed sessions. Clicking across many sessions must
@@ -365,6 +304,7 @@ function acpToolsSignatureFor(s: BridgeSession): string {
 export class SessionBridgeManager {
   readonly mcpRelay: McpRelayServer
   private readonly healthStore: CatalogAndHealthStore
+  private readonly persistence: SessionPersistenceStore
   private sessions = new Map<string, BridgeSession>()
   private onStateChanged?: (sessionID: string) => void
   private createProcFn: (options: AcpProcessOptions) => AcpProcess
@@ -502,6 +442,13 @@ export class SessionBridgeManager {
       queryVersion: options?.queryVersion ?? (() => queryAgyVersion()),
       onCatalogChanged: options?.onCatalogChanged,
     })
+    this.persistence = new SessionPersistenceStore({
+      ctx,
+      titleTranslator: this.titleTranslator,
+      cleanConversations: this.cleanConversationsFn,
+      isDisposed: () => this.disposed,
+      isCurrentSession: (s) => this.sessions.get(s.sessionID) === s,
+    })
     this.mcpRelay = new McpRelayServer({
       getTools: (sessionID) => {
         const s = this.sessions.get(sessionID)
@@ -593,6 +540,13 @@ export class SessionBridgeManager {
     return s
   }
 
+  private touchSessionLru(s: BridgeSession): void {
+    if (this.sessions.get(s.sessionID) === s) {
+      this.sessions.delete(s.sessionID)
+      this.sessions.set(s.sessionID, s)
+    }
+  }
+
   private isPrunableColdSession(s: BridgeSession, preserveSessionID?: string): boolean {
     if (s.sessionID === preserveSessionID) return false
     return Boolean(
@@ -615,17 +569,26 @@ export class SessionBridgeManager {
   private pruneColdSessions(preserveSessionID?: string): void {
     if (this.maxColdSessions <= 0 || this.sessions.size <= this.maxColdSessions) return
     let coldCount = 0
-    const candidates: string[] = []
+    const emptyShellVictims: string[] = []
+    const subagentVictims: string[] = []
+    const mainVictims: string[] = []
     for (const [id, s] of this.sessions) {
       if (!s.proc && !s.activeTurn && !s.startLock) {
         coldCount++
         if (this.isPrunableColdSession(s, preserveSessionID)) {
-          candidates.push(id)
+          if (!s.acpSessionId && !s.lastRelayedToolCount) {
+            emptyShellVictims.push(id)
+          } else if (s.isSubagent === true) {
+            subagentVictims.push(id)
+          } else {
+            mainVictims.push(id)
+          }
         }
       }
     }
-    while (coldCount > this.maxColdSessions && candidates.length > 0) {
-      const victim = candidates.shift()!
+    const orderedVictims = [...emptyShellVictims, ...subagentVictims, ...mainVictims]
+    while (coldCount > this.maxColdSessions && orderedVictims.length > 0) {
+      const victim = orderedVictims.shift()!
       this.sessions.delete(victim)
       coldCount--
     }
@@ -865,17 +828,7 @@ export class SessionBridgeManager {
   }
 
   private isSteerYieldBlocked(turn: ActiveTurn): boolean {
-    return (
-      (turn.activePermissions ?? 0) > 0 ||
-      (turn.activeSudoRedirects ?? 0) > 0 ||
-      Boolean(turn.cancellingForSudoFollowUp) ||
-      turn.dispatchedCallIds.size > 0 ||
-      turn.pendingMcpCalls.size > 0 ||
-      turn.activeNativeTools.size > 0 ||
-      (turn.deferredAskQuestions?.size ?? 0) > 0 ||
-      (turn.deferredSudoCommands?.size ?? 0) > 0 ||
-      (turn.deferredMcpWrappers?.size ?? 0) > 0
-    )
+    return isSteerYieldBlocked(turn)
   }
 
   /**
@@ -1430,8 +1383,8 @@ export class SessionBridgeManager {
         (turn.backgroundNativeTools?.size ?? 0) === 0
 
       await proc.closeSession(initialSessionId).catch(() => {})
-      await this.loadCheckpoints(s)
-      await this.clearCheckpoints(s)
+      await this.persistence.loadCheckpoints(s)
+      await this.persistence.clearCheckpoints(s)
 
       if (!canRetryTransparently) {
         if (s.acpSessionId === initialSessionId) {
@@ -1647,11 +1600,12 @@ export class SessionBridgeManager {
         s.revertStaged = undefined
         s.pendingRevertSync = undefined
         s.lastSeenAcpAssistantCount = undefined
+        s.turnCountLoaded = true
         s.pendingInboxItems?.clear()
         s.promotedMessageIds?.clear()
         this.clearIdleTracking(sessionID)
-        await this.loadCheckpoints(s)
-        await this.clearCheckpoints(s, { cleanLeafIds: true })
+        await this.persistence.loadCheckpoints(s)
+        await this.persistence.clearCheckpoints(s, { cleanLeafIds: true })
         await this.runStorageRemove(sessionID)
       } finally {
         if (s.resetLock === resetGate) s.resetLock = undefined
@@ -1676,12 +1630,12 @@ export class SessionBridgeManager {
         lastError: null,
         startGeneration: 0,
       }
-      await this.loadCheckpoints(temp)
-      await this.clearCheckpoints(temp, { cleanLeafIds: true })
+      await this.persistence.loadCheckpoints(temp)
+      await this.persistence.clearCheckpoints(temp, { cleanLeafIds: true })
       await this.runStorageRemove(sessionID)
     }
     clearAutoDerivedTitle(sessionID)
-    await this.clearTitleSubtitle(sessionID)
+    await this.persistence.clearTitleState(sessionID, this.sessions.get(sessionID))
     const s = this.sessions.get(sessionID)
     if (s && !s.activeTurn && !s.startLock) {
       this.sessions.delete(sessionID)
@@ -1767,10 +1721,12 @@ export class SessionBridgeManager {
         s.lastContextUsed = undefined
         s.titleSeq = (s.titleSeq ?? 0) + 1
         s.lastTitleSent = undefined
+        s.lastSeenAcpAssistantCount = undefined
+        s.turnCountLoaded = true
         s.pendingInboxItems?.clear()
         this.clearIdleTracking(sessionID)
-        await this.loadCheckpoints(s)
-        await this.clearCheckpoints(s, { cleanLeafIds: true })
+        await this.persistence.loadCheckpoints(s)
+        await this.persistence.clearCheckpoints(s, { cleanLeafIds: true })
         await this.runStorageRemove(sessionID)
       } finally {
         if (s.resetLock === resetGate) s.resetLock = undefined
@@ -1802,37 +1758,7 @@ export class SessionBridgeManager {
     // detaches it itself after enqueueing the error + close. Detaching first
     // would orphan the stream: the error would sit in bufferedParts and any
     // reader would hang forever on a never-closing stream.
-    for (const call of turn.pendingMcpCalls.values()) {
-      if (!call.resolved) {
-        call.resolved = true
-        try {
-          call.abortCleanup?.()
-        } catch {}
-        call.abortCleanup = undefined
-        call.resolve({
-          content: [{ type: "text", text: reason }],
-          isError: true,
-        })
-      } else {
-        try {
-          call.abortCleanup?.()
-        } catch {}
-        call.abortCleanup = undefined
-      }
-    }
-    turn.pendingMcpCalls.clear()
-    turn.dispatchedCallIds.clear()
-    turn.deferredAskQuestions?.clear()
-    turn.deferredSudoCommands?.clear()
-    turn.deferredMcpWrappers?.clear()
-    turn.sudoSecretCallIds?.clear()
-    if (turn.pendingSudoFollowUpBlocks) turn.pendingSudoFollowUpBlocks.length = 0
-    if (turn.queuedSudoPromotedBlocks) turn.queuedSudoPromotedBlocks.length = 0
-    turn.activeSudoRedirects = 0
-    turn.cancellingForSudoFollowUp = false
-    turn.suppressUpdatesForSudoCancel = false
-    turn.pendingSteerYield = false
-    turn.toolSuccessAnswers?.clear()
+    abortAndClearTurnPendingState(turn, reason)
 
     this.finishControllerWithError(turn, new Error(reason))
     if (s.activeTurn === turn) {
@@ -1851,41 +1777,7 @@ export class SessionBridgeManager {
     rawFinish: string,
     local = false,
   ): void {
-    if (turn.flushTimer) {
-      clearTimeout(turn.flushTimer)
-      turn.flushTimer = undefined
-    }
-    for (const call of turn.pendingMcpCalls.values()) {
-      if (!call.resolved) {
-        call.resolved = true
-        try {
-          call.abortCleanup?.()
-        } catch {}
-        call.abortCleanup = undefined
-        call.resolve({
-          content: [{ type: "text", text }],
-          isError: true,
-        })
-      } else {
-        try {
-          call.abortCleanup?.()
-        } catch {}
-        call.abortCleanup = undefined
-      }
-    }
-    turn.pendingMcpCalls.clear()
-    turn.dispatchedCallIds.clear()
-    turn.deferredAskQuestions?.clear()
-    turn.deferredSudoCommands?.clear()
-    turn.deferredMcpWrappers?.clear()
-    turn.sudoSecretCallIds?.clear()
-    if (turn.pendingSudoFollowUpBlocks) turn.pendingSudoFollowUpBlocks.length = 0
-    if (turn.queuedSudoPromotedBlocks) turn.queuedSudoPromotedBlocks.length = 0
-    turn.activeSudoRedirects = 0
-    turn.cancellingForSudoFollowUp = false
-    turn.suppressUpdatesForSudoCancel = false
-    turn.pendingSteerYield = false
-    turn.toolSuccessAnswers?.clear()
+    abortAndClearTurnPendingState(turn, text)
 
     this.closeOpenBlocks(turn)
     this.finishUnconfirmedNativeTools(turn)
@@ -2010,103 +1902,16 @@ export class SessionBridgeManager {
     } catch {}
   }
 
-  private async runStorageGet(sessionID: string): Promise<string | undefined> {
-    try {
-      const val = await Effect.runPromise(this.ctx.storage.get(`${STORAGE_KEY_PREFIX}${sessionID}`))
-      return typeof val === "string" && val.length > 0 ? val : undefined
-    } catch {
-      return undefined
-    }
+  private runStorageGet(sessionID: string): Promise<string | undefined> {
+    return this.persistence.getSessionId(sessionID)
   }
 
-  private async runStorageSet(sessionID: string, acpSessionId: string): Promise<void> {
-    try {
-      await Effect.runPromise(
-        this.ctx.storage.set(`${STORAGE_KEY_PREFIX}${sessionID}`, acpSessionId),
-      )
-    } catch {}
+  private runStorageSet(sessionID: string, acpSessionId: string): Promise<void> {
+    return this.persistence.setSessionId(sessionID, acpSessionId)
   }
 
-  private async runStorageRemove(sessionID: string): Promise<void> {
-    try {
-      await Effect.runPromise(this.ctx.storage.remove(`${STORAGE_KEY_PREFIX}${sessionID}`))
-    } catch {}
-  }
-
-  private async loadTitleState(
-    s: BridgeSession,
-  ): Promise<{ readonly lastRawTitle?: string; readonly lastSubtitle?: string }> {
-    if (s.titleStateLoaded) {
-      return { lastRawTitle: s.persistedRawTitle, lastSubtitle: s.lastSubtitle }
-    }
-    try {
-      const raw = await Effect.runPromise(
-        this.ctx.storage.get(`${TITLE_STATE_STORAGE_KEY_PREFIX}${s.sessionID}`),
-      )
-      if (raw && typeof raw === "object") {
-        const rec = raw as { lastRawTitle?: unknown; lastSubtitle?: unknown }
-        if (typeof rec.lastRawTitle === "string" && rec.lastRawTitle.trim().length > 0) {
-          s.persistedRawTitle = rec.lastRawTitle.trim()
-        }
-        if (typeof rec.lastSubtitle === "string" && rec.lastSubtitle.trim().length > 0) {
-          s.lastSubtitle = rec.lastSubtitle.trim()
-        }
-      } else {
-        const legacySub = await Effect.runPromise(
-          this.ctx.storage.get(`${TITLE_SUBTITLE_STORAGE_KEY_PREFIX}${s.sessionID}`),
-        )
-        if (typeof legacySub === "string" && legacySub.trim().length > 0) {
-          s.lastSubtitle = legacySub.trim()
-        }
-      }
-    } catch {}
-    s.titleStateLoaded = true
-    return { lastRawTitle: s.persistedRawTitle, lastSubtitle: s.lastSubtitle }
-  }
-
-  private async persistTitleState(
-    s: BridgeSession,
-    next: { readonly lastRawTitle?: string; readonly lastSubtitle?: string },
-  ): Promise<void> {
-    const lastRawTitle = next.lastRawTitle?.trim() || undefined
-    const lastSubtitle = next.lastSubtitle?.trim() || undefined
-    s.persistedRawTitle = lastRawTitle
-    s.lastSubtitle = lastSubtitle
-    s.titleStateLoaded = true
-    try {
-      if (lastRawTitle || lastSubtitle) {
-        await Effect.runPromise(
-          this.ctx.storage.set(`${TITLE_STATE_STORAGE_KEY_PREFIX}${s.sessionID}`, {
-            ...(lastRawTitle ? { lastRawTitle } : {}),
-            ...(lastSubtitle ? { lastSubtitle } : {}),
-          } as unknown as any),
-        )
-      } else {
-        await Effect.runPromise(
-          this.ctx.storage.remove(`${TITLE_STATE_STORAGE_KEY_PREFIX}${s.sessionID}`),
-        )
-      }
-      await Effect.runPromise(
-        this.ctx.storage.remove(`${TITLE_SUBTITLE_STORAGE_KEY_PREFIX}${s.sessionID}`),
-      )
-    } catch {}
-  }
-
-  private async clearTitleSubtitle(sessionID: string): Promise<void> {
-    const s = this.sessions.get(sessionID)
-    if (s) {
-      s.lastSubtitle = undefined
-      s.persistedRawTitle = undefined
-      s.titleStateLoaded = true
-    }
-    try {
-      await Effect.runPromise(
-        this.ctx.storage.remove(`${TITLE_STATE_STORAGE_KEY_PREFIX}${sessionID}`),
-      )
-      await Effect.runPromise(
-        this.ctx.storage.remove(`${TITLE_SUBTITLE_STORAGE_KEY_PREFIX}${sessionID}`),
-      )
-    } catch {}
+  private runStorageRemove(sessionID: string): Promise<void> {
+    return this.persistence.removeSessionId(sessionID)
   }
 
   markRevertStaged(sessionID: string): void {
@@ -2127,74 +1932,6 @@ export class SessionBridgeManager {
     const s = this.getOrCreateSession(sessionID)
     s.pendingRevertSync = true
     s.revertStaged = false
-  }
-
-  private scheduleConversationClean(ids: readonly string[]): void {
-    if (ids.length === 0) return
-    try {
-      void Promise.resolve(this.cleanConversationsFn(ids)).catch(() => {})
-    } catch {}
-  }
-
-  private async loadCheckpoints(s: BridgeSession): Promise<RevertCheckpoint[]> {
-    if (s.checkpointsLoaded && Array.isArray(s.revertCheckpoints)) {
-      return s.revertCheckpoints
-    }
-    try {
-      const raw = await Effect.runPromise(
-        this.ctx.storage.get(`${CHECKPOINTS_STORAGE_KEY_PREFIX}${s.sessionID}`),
-      )
-      if (Array.isArray(raw)) {
-        const valid = raw.filter(
-          (item): item is RevertCheckpoint =>
-            Boolean(
-              item &&
-                typeof item === "object" &&
-                typeof (item as any).fingerprint === "string" &&
-                typeof (item as any).acpSessionId === "string" &&
-                (item as any).acpSessionId.length > 0 &&
-                typeof (item as any).createdAt === "number",
-            ),
-        )
-        s.revertCheckpoints = valid
-        s.checkpointsLoaded = true
-        return valid
-      }
-    } catch {}
-    s.revertCheckpoints = s.revertCheckpoints ?? []
-    s.checkpointsLoaded = true
-    return s.revertCheckpoints
-  }
-
-  private async persistCheckpoints(s: BridgeSession): Promise<void> {
-    const list = s.revertCheckpoints ?? []
-    try {
-      if (list.length === 0) {
-        await Effect.runPromise(
-          this.ctx.storage.remove(`${CHECKPOINTS_STORAGE_KEY_PREFIX}${s.sessionID}`),
-        )
-      } else {
-        await Effect.runPromise(
-          this.ctx.storage.set(`${CHECKPOINTS_STORAGE_KEY_PREFIX}${s.sessionID}`, list as unknown as any),
-        )
-      }
-    } catch {}
-  }
-
-  private async clearCheckpoints(
-    s: BridgeSession,
-    opts?: { readonly cleanLeafIds?: boolean },
-  ): Promise<void> {
-    const existing = s.revertCheckpoints ?? []
-    s.revertCheckpoints = []
-    s.checkpointsLoaded = true
-    if (opts?.cleanLeafIds && existing.length > 0) {
-      const ids = existing
-        .map((c) => c.acpSessionId)
-        .filter((id) => id && id !== s.acpSessionId)
-      if (ids.length > 0) this.scheduleConversationClean(ids)
-    }
-    await this.persistCheckpoints(s)
   }
 
   private async ensureAcpSession(
@@ -2307,8 +2044,8 @@ export class SessionBridgeManager {
           await oldProc.closeSession(oldSid).catch(() => {})
         }
         await oldProc.dispose().catch(() => {})
-        await this.loadCheckpoints(s)
-        await this.clearCheckpoints(s, { cleanLeafIds: true })
+        await this.persistence.loadCheckpoints(s)
+        await this.persistence.clearCheckpoints(s, { cleanLeafIds: true })
         await this.runStorageRemove(s.sessionID)
         skipResumeForRefresh = true
         throwIfStale()
@@ -2328,8 +2065,8 @@ export class SessionBridgeManager {
         s.lastModeApplied = undefined
         s.lastContextUsed = undefined
         await s.proc.closeSession(staleId).catch(() => {})
-        await this.loadCheckpoints(s)
-        await this.clearCheckpoints(s, { cleanLeafIds: true })
+        await this.persistence.loadCheckpoints(s)
+        await this.persistence.clearCheckpoints(s, { cleanLeafIds: true })
         skipResumeForRefresh = true
         throwIfStale()
       }
@@ -2577,34 +2314,7 @@ export class SessionBridgeManager {
         turn,
         new Error(s.lastError),
       )
-      for (const c of turn.pendingMcpCalls.values()) {
-        if (!c.resolved) {
-          c.resolved = true
-          try {
-            c.abortCleanup?.()
-          } catch {}
-          c.abortCleanup = undefined
-          c.resolve({ content: [{ type: "text", text: "ACP process exited" }], isError: true })
-        } else {
-          try {
-            c.abortCleanup?.()
-          } catch {}
-          c.abortCleanup = undefined
-        }
-      }
-      turn.pendingMcpCalls.clear()
-      turn.dispatchedCallIds.clear()
-      turn.deferredAskQuestions?.clear()
-      turn.deferredSudoCommands?.clear()
-      turn.deferredMcpWrappers?.clear()
-      turn.sudoSecretCallIds?.clear()
-      if (turn.pendingSudoFollowUpBlocks) turn.pendingSudoFollowUpBlocks.length = 0
-      if (turn.queuedSudoPromotedBlocks) turn.queuedSudoPromotedBlocks.length = 0
-      turn.activeSudoRedirects = 0
-      turn.cancellingForSudoFollowUp = false
-      turn.suppressUpdatesForSudoCancel = false
-      turn.pendingSteerYield = false
-      turn.toolSuccessAnswers?.clear()
+      abortAndClearTurnPendingState(turn, "ACP process exited")
       turn.bufferedParts.length = 0
       s.activeTurn = undefined
     }
@@ -2734,36 +2444,7 @@ export class SessionBridgeManager {
   }
 
   private formatSudoSecretFollowUpBlock(command: string, res: McpCallToolResult): AcpContentBlock {
-    const resultText =
-      res.content
-        .map((c) => (c?.type === "text" && typeof c.text === "string" ? c.text : ""))
-        .filter(Boolean)
-        .join("\n")
-        .trim() || (res.isError ? "OpenChamber secret tool failed." : "{}")
-
-    let parsed: any
-    try {
-      parsed = JSON.parse(resultText)
-    } catch {
-      parsed = undefined
-    }
-
-    const declinedOrUnanswered =
-      res.isError === true ||
-      parsed?.ok === false ||
-      parsed?.status === "declined" ||
-      parsed?.data?.status === "declined" ||
-      parsed?.answered === false ||
-      parsed?.data?.answered === false
-
-    const header = declinedOrUnanswered
-      ? `[OpenChamber secret card (\`openchamber_secret\` -> \`secret.run\`) did NOT execute the intercepted sudo command \`${command}\` because the user declined, replied in chat instead, or the secret tool returned an error. Native \`run_command\` was NOT executed. Do NOT automatically retry the same sudo command unless the user asks; respond based on this \`openchamber_secret\` result:]`
-      : `[OpenChamber secret card (\`openchamber_secret\` -> \`secret.run\`) executed the intercepted sudo command \`${command}\` on your behalf (native \`run_command\` was skipped so \`sudo\` could read the password privately via \`SUDO_ASKPASS\`). Do NOT re-run this command if it already succeeded; continue your task using this \`openchamber_secret\` output:]`
-
-    return {
-      type: "text",
-      text: `${header}\n${resultText}`,
-    }
+    return formatSudoSecretFollowUpBlock(command, res)
   }
 
   private attachTurnPromptLifecycle(
@@ -2872,38 +2553,7 @@ export class SessionBridgeManager {
           void proc.dispose().catch(() => {})
         }
 
-        if (turn.flushTimer) {
-          clearTimeout(turn.flushTimer)
-          turn.flushTimer = undefined
-        }
-        for (const c of turn.pendingMcpCalls.values()) {
-          if (!c.resolved) {
-            c.resolved = true
-            try {
-              c.abortCleanup?.()
-            } catch {}
-            c.abortCleanup = undefined
-            c.resolve({ content: [{ type: "text", text: error.message }], isError: true })
-          } else {
-            try {
-              c.abortCleanup?.()
-            } catch {}
-            c.abortCleanup = undefined
-          }
-        }
-        turn.pendingMcpCalls.clear()
-        turn.dispatchedCallIds.clear()
-        turn.deferredAskQuestions?.clear()
-        turn.deferredSudoCommands?.clear()
-        turn.deferredMcpWrappers?.clear()
-        turn.sudoSecretCallIds?.clear()
-        if (turn.pendingSudoFollowUpBlocks) turn.pendingSudoFollowUpBlocks.length = 0
-        if (turn.queuedSudoPromotedBlocks) turn.queuedSudoPromotedBlocks.length = 0
-        turn.activeSudoRedirects = 0
-        turn.cancellingForSudoFollowUp = false
-        turn.suppressUpdatesForSudoCancel = false
-        turn.pendingSteerYield = false
-        turn.toolSuccessAnswers?.clear()
+        abortAndClearTurnPendingState(turn, error.message)
 
         s.lastError = error.message
         this.finishControllerWithError(turn, error)
@@ -3316,12 +2966,7 @@ export class SessionBridgeManager {
   }
 
   private detachController(turn: ActiveTurn): ReadableStreamDefaultController<LanguageModelV3StreamPart> | undefined {
-    const ctrl = turn.controller
-    turn.controller = undefined
-    const cleanup = turn.controllerCleanup
-    turn.controllerCleanup = undefined
-    cleanup?.()
-    return ctrl
+    return detachTurnController(turn)
   }
 
   private createBoundStream(
@@ -3360,162 +3005,21 @@ export class SessionBridgeManager {
   }
 
   private emitPart(turn: ActiveTurn, part: LanguageModelV3StreamPart): void {
-    if (turn.controller) {
-      try {
-        turn.controller.enqueue(part)
-        return
-      } catch {}
-    }
-    turn.bufferedParts.push(part)
+    emitTurnPart(turn, part)
   }
 
   private closeOpenBlocks(turn: ActiveTurn): void {
-    if (turn.openReasoningId) {
-      const id = turn.openReasoningId
-      turn.openReasoningId = undefined
-      this.emitPart(turn, {
-        type: "reasoning-end",
-        id,
-        providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
-      })
-    }
-    if (turn.openTextId) {
-      const id = turn.openTextId
-      turn.openTextId = undefined
-      this.emitPart(turn, {
-        type: "text-end",
-        id,
-        providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
-      })
-    }
+    closeOpenTurnBlocks(turn)
   }
 
   private finishControllerWithError(turn: ActiveTurn, error: Error): void {
-    const ctrl = this.detachController(turn)
-    if (!ctrl) {
-      turn.bufferedParts.push({ type: "error", error })
-      return
-    }
-    try {
-      ctrl.enqueue({ type: "error", error })
-      ctrl.close()
-    } catch {}
+    finishTurnControllerWithError(turn, error)
   }
 
   private handleAcpUpdate(s: BridgeSession, update: AcpSessionUpdate): void {
     const kind = update.sessionUpdate
     if (kind === "session_info_update" && typeof update.title === "string" && update.title.trim()) {
-      const rawTitle = update.title.trim()
-      if (s.lastTitleSent !== rawTitle) {
-        s.lastTitleSent = rawTitle
-        const seq = (s.titleSeq ?? 0) + 1
-        s.titleSeq = seq
-        void (async () => {
-          // Reading the current title is required to distinguish first naming
-          // from subsequent `: <subtitle>` updates; never overwrite blindly.
-          if (typeof this.ctx.session?.get !== "function") {
-            return
-          }
-          const prevState = await this.loadTitleState(s)
-          if (this.disposed || s.titleSeq !== seq || this.sessions.get(s.sessionID) !== s) {
-            return
-          }
-          // Skip re-emitted identical raw titles after plugin reload / server restart
-          // so we neither re-translate nor trigger duplicate subtitle drift.
-          if (prevState.lastRawTitle === rawTitle) {
-            return
-          }
-          const readSessionTitle = async (): Promise<{
-            readonly ok: boolean
-            readonly title?: string
-          }> => {
-            const info = await Effect.runPromise(
-              this.ctx.session.get({ sessionID: s.sessionID as any }).pipe(
-                Effect.catch(() => Effect.succeed(undefined)),
-              ),
-            ).catch(() => undefined)
-            if (info === undefined || info === null) return { ok: false }
-            if (typeof (info as any)?.title === "string") {
-              return { ok: true, title: (info as any).title }
-            }
-            if (typeof (info as any)?.data?.title === "string") {
-              return { ok: true, title: (info as any).data.title }
-            }
-            return { ok: true, title: undefined }
-          }
-
-          const pre = await readSessionTitle()
-          if (!pre.ok || this.disposed || s.titleSeq !== seq || this.sessions.get(s.sessionID) !== s) {
-            return
-          }
-          const existingPrimaryTitle = isReplaceableSessionTitle(pre.title, s.sessionID)
-            ? undefined
-            : extractPrimaryTitleBody(pre.title, prevState.lastSubtitle) || undefined
-
-          const translated = await this.titleTranslator
-            .translate(rawTitle, existingPrimaryTitle ? { existingPrimaryTitle } : undefined)
-            .catch(() => rawTitle)
-          if (this.disposed || s.titleSeq !== seq || this.sessions.get(s.sessionID) !== s) {
-            return
-          }
-          // Re-read latest title right before updating so in-flight manual renames
-          // or `[topic] ` prefix additions during translation are preserved.
-          const latest = await readSessionTitle()
-          if (!latest.ok || this.disposed || s.titleSeq !== seq || this.sessions.get(s.sessionID) !== s) {
-            return
-          }
-          const existingTitle = latest.title
-          const composed = composeSessionTitle(existingTitle, translated, {
-            sessionID: s.sessionID,
-            previousSubtitle: prevState.lastSubtitle,
-          })
-          if (!composed.title || composed.title === existingTitle) {
-            if (composed.title) {
-              clearAutoDerivedTitle(s.sessionID)
-              await this.persistTitleState(s, {
-                lastRawTitle: rawTitle,
-                lastSubtitle: composed.subtitle,
-              })
-            }
-            return
-          }
-          if (!s.selfUpdatingTitles) s.selfUpdatingTitles = new Map()
-          while (s.selfUpdatingTitles.size >= 8) {
-            const oldest = s.selfUpdatingTitles.keys().next().value
-            if (oldest === undefined) break
-            s.selfUpdatingTitles.delete(oldest)
-          }
-          s.selfUpdatingTitles.set(composed.title, (s.selfUpdatingTitles.get(composed.title) ?? 0) + 1)
-          s.inFlightSelfRenames = (s.inFlightSelfRenames ?? 0) + 1
-          let updated = true
-          try {
-            await Effect.runPromise(
-              this.ctx.session.update({ sessionID: s.sessionID as any, title: composed.title }).pipe(
-                Effect.catch(() =>
-                  Effect.sync(() => {
-                    updated = false
-                  }),
-                ),
-              ),
-            )
-          } finally {
-            s.inFlightSelfRenames = Math.max(0, (s.inFlightSelfRenames ?? 1) - 1)
-            if (!updated) {
-              const rem = (s.selfUpdatingTitles.get(composed.title) ?? 1) - 1
-              if (rem <= 0) s.selfUpdatingTitles.delete(composed.title)
-              else s.selfUpdatingTitles.set(composed.title, rem)
-            }
-          }
-          if (!updated || this.disposed || s.titleSeq !== seq || this.sessions.get(s.sessionID) !== s) {
-            return
-          }
-          clearAutoDerivedTitle(s.sessionID)
-          await this.persistTitleState(s, {
-            lastRawTitle: rawTitle,
-            lastSubtitle: composed.subtitle,
-          })
-        })()
-      }
+      this.persistence.handleSessionInfoTitleUpdate(s, update.title)
       return
     }
 
@@ -3875,31 +3379,7 @@ export class SessionBridgeManager {
     displayName: string,
     rawInput: unknown,
   ): void {
-    this.closeOpenBlocks(turn)
-    const jsonInput = JSON.stringify(rawInput ?? {})
-    this.emitPart(turn, {
-      type: "tool-input-start",
-      id: callId,
-      toolName: displayName,
-      providerExecuted: true,
-    })
-    this.emitPart(turn, {
-      type: "tool-input-delta",
-      id: callId,
-      delta: jsonInput,
-    })
-    this.emitPart(turn, {
-      type: "tool-input-end",
-      id: callId,
-    })
-    this.emitPart(turn, {
-      type: "tool-call",
-      toolCallId: callId,
-      toolName: displayName,
-      input: jsonInput,
-      providerExecuted: true,
-      providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
-    })
+    emitNativeToolCallParts(turn, callId, displayName, rawInput)
   }
 
   /**
@@ -3925,76 +3405,17 @@ export class SessionBridgeManager {
     turn: ActiveTurn,
     message = "Tool continued running in background after this turn ended.",
   ): void {
-    if (!turn.backgroundNativeTools || turn.backgroundNativeTools.size === 0) return
-    for (const [toolCallId, toolName] of turn.backgroundNativeTools) {
-      turn.relayedUpdateIds.add(toolCallId)
-      this.emitPart(turn, {
-        type: "tool-result",
-        toolCallId,
-        toolName,
-        result: {
-          status: "running_in_background",
-          message,
-        },
-        isError: false,
-        providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
-      })
-    }
-    turn.backgroundNativeTools.clear()
+    finishBackgroundNativeToolParts(turn, message)
   }
 
   private finishUnconfirmedNativeTools(turn: ActiveTurn): void {
-    for (const [toolCallId, toolName] of turn.activeNativeTools) {
-      this.emitPart(turn, {
-        type: "tool-result",
-        toolCallId,
-        toolName,
-        result: {
-          status: "unknown",
-          message: "ACP did not report a final status for this tool call.",
-        },
-        isError: true,
-        providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
-      })
-    }
-    turn.activeNativeTools.clear()
-    this.finishBackgroundNativeTools(turn)
+    finishUnconfirmedNativeToolParts(turn)
   }
 
   private finalizeTurnStop(s: BridgeSession, turn: ActiveTurn): void {
-    if (turn.flushTimer) {
-      clearTimeout(turn.flushTimer)
-      turn.flushTimer = undefined
-    }
-    for (const call of turn.pendingMcpCalls.values()) {
-      if (!call.resolved) {
-        call.resolved = true
-        try {
-          call.abortCleanup?.()
-        } catch {}
-        call.abortCleanup = undefined
-        call.resolve({
-          content: [{ type: "text", text: "Turn ended before OpenCode tool dispatch." }],
-          isError: true,
-        })
-      } else {
-        try {
-          call.abortCleanup?.()
-        } catch {}
-        call.abortCleanup = undefined
-      }
-    }
-    turn.pendingMcpCalls.clear()
-    turn.dispatchedCallIds.clear()
-    turn.deferredMcpWrappers?.clear()
-    turn.sudoSecretCallIds?.clear()
-    if (turn.pendingSudoFollowUpBlocks) turn.pendingSudoFollowUpBlocks.length = 0
-    if (turn.queuedSudoPromotedBlocks) turn.queuedSudoPromotedBlocks.length = 0
-    turn.activeSudoRedirects = 0
-    turn.cancellingForSudoFollowUp = false
-    turn.suppressUpdatesForSudoCancel = false
-    turn.pendingSteerYield = false
-    turn.toolSuccessAnswers?.clear()
+    abortAndClearTurnPendingState(turn, "Turn ended before OpenCode tool dispatch.", {
+      preserveDeferredForStop: true,
+    })
 
     this.closeOpenBlocks(turn)
 
@@ -4023,6 +3444,18 @@ export class SessionBridgeManager {
     this.finishUnconfirmedNativeTools(turn)
 
     const stopReason = turn.promptResult?.stopReason
+    if (
+      turn.committedAssistantCountOnStop !== undefined &&
+      turn.partSeq > 0 &&
+      stopReason !== "steer_yield" &&
+      s.acpSessionId
+    ) {
+      const nextCommitted = Math.max(
+        s.lastSeenAcpAssistantCount ?? 0,
+        turn.committedAssistantCountOnStop,
+      )
+      void this.persistence.persistCommittedTurnCount(s, nextCommitted)
+    }
     const unified: LanguageModelV3FinishReason["unified"] =
       stopReason === "max_tokens" ? "length" : "stop"
 
@@ -4377,35 +3810,7 @@ export class SessionBridgeManager {
     text: string,
     rawFinish: string,
   ): ReadableStream<LanguageModelV3StreamPart> {
-    // Local harness statuses (cooldown blocks, restarts, missing CLI), not
-    // turns that ran through `agy acp`. Tagged with a localStatus marker so
-    // hasUnseenNonAcpAssistantHistory skips them: they are neither a completed
-    // ACP handoff checkpoint nor a foreign model turn.
-    const id = "t_1"
-    const localMeta = { providerMetadata: { [ACP_PROVIDER_ID]: { localStatus: true } } } as const
-    return new ReadableStream<LanguageModelV3StreamPart>({
-      start: (controller) => {
-        controller.enqueue({ type: "stream-start", warnings: [] })
-        controller.enqueue({
-          type: "text-start",
-          id,
-          ...localMeta,
-        })
-        controller.enqueue({ type: "text-delta", id, delta: text })
-        controller.enqueue({
-          type: "text-end",
-          id,
-          ...localMeta,
-        })
-        controller.enqueue({
-          type: "finish",
-          finishReason: { unified: "stop", raw: rawFinish },
-          usage: buildUsage(),
-          ...localMeta,
-        })
-        controller.close()
-      },
-    })
+    return createImmediateLocalStatusStream(text, rawFinish)
   }
 
   createLanguageModel(modelID: string): LanguageModelV3 {
@@ -4473,6 +3878,7 @@ export class SessionBridgeManager {
         }
 
         const s = bridge.getOrCreateSession(sessionID)
+        bridge.touchSessionLru(s)
         if (agentHeader) {
           s.selectedAgent = agentHeader
         }
@@ -4674,22 +4080,23 @@ export class SessionBridgeManager {
         }
 
         const prefixInfo = computePromptPrefixFingerprint(options.prompt)
+        const priorCommittedTurns = await bridge.persistence.loadCommittedTurnCount(s)
         const revertedByEvent = s.pendingRevertSync === true || s.revertStaged === true
         const revertedByTruncation =
           !revertedByEvent &&
-          (s.lastSeenAcpAssistantCount ?? 0) > 0 &&
-          prefixInfo.acpAssistantCount < (s.lastSeenAcpAssistantCount ?? 0) &&
+          priorCommittedTurns > 0 &&
+          prefixInfo.acpAssistantCount < priorCommittedTurns &&
           !hasCompactionMarker(options.prompt)
         const isRevert = revertedByEvent || revertedByTruncation
 
         if (isRevert) {
           s.pendingRevertSync = false
           s.revertStaged = false
-          const checkpoints = await bridge.loadCheckpoints(s)
+          const checkpoints = await bridge.persistence.loadCheckpoints(s)
           if (prefixInfo.prefixMessageCount === 0) {
             await bridge.softResetForHandoff(sessionID)
-            await bridge.clearCheckpoints(s, { cleanLeafIds: true })
-            s.lastSeenAcpAssistantCount = 0
+            await bridge.persistence.clearCheckpoints(s, { cleanLeafIds: true })
+            await bridge.persistence.persistCommittedTurnCount(s, 0)
           } else {
             let matchIdx = -1
             for (let i = checkpoints.length - 1; i >= 0; i--) {
@@ -4705,9 +4112,9 @@ export class SessionBridgeManager {
                 .map((c) => c.acpSessionId)
                 .filter((id) => id && id !== targetForkId && id !== s.acpSessionId)
               s.revertCheckpoints = checkpoints.slice(0, matchIdx)
-              await bridge.persistCheckpoints(s)
+              await bridge.persistence.persistCheckpoints(s)
               if (obsoleteIds.length > 0) {
-                bridge.scheduleConversationClean(obsoleteIds)
+                bridge.persistence.scheduleConversationClean(obsoleteIds)
               }
               if (s.proc && !s.proc.isClosed && s.acpSessionId && s.acpSessionId !== targetForkId) {
                 await s.proc.closeSession(s.acpSessionId).catch(() => {})
@@ -4719,18 +4126,18 @@ export class SessionBridgeManager {
               s.pendingFreshHandoff = undefined
               s.lastContextUsed = undefined
               await bridge.runStorageSet(sessionID, targetForkId)
-              s.lastSeenAcpAssistantCount = prefixInfo.acpAssistantCount
+              await bridge.persistence.persistCommittedTurnCount(s, prefixInfo.acpAssistantCount)
             } else {
               await bridge.softResetForHandoff(sessionID)
-              await bridge.clearCheckpoints(s, { cleanLeafIds: true })
-              s.lastSeenAcpAssistantCount = prefixInfo.acpAssistantCount
+              await bridge.persistence.clearCheckpoints(s, { cleanLeafIds: true })
+              await bridge.persistence.persistCommittedTurnCount(s, prefixInfo.acpAssistantCount)
             }
           }
         } else {
-          s.lastSeenAcpAssistantCount = Math.max(
-            s.lastSeenAcpAssistantCount ?? 0,
-            prefixInfo.acpAssistantCount,
-          )
+          const nextSeen = Math.max(priorCommittedTurns, prefixInfo.acpAssistantCount)
+          if (nextSeen !== priorCommittedTurns) {
+            await bridge.persistence.persistCommittedTurnCount(s, nextSeen)
+          }
         }
 
         // T3-Code-style create_with_handoff (v0.2.0): never hit a thread lock.
@@ -4845,7 +4252,7 @@ export class SessionBridgeManager {
           prefixInfo.prefixMessageCount > 0 &&
           typeof (proc as any).forkSession === "function"
         ) {
-          const checkpoints = await bridge.loadCheckpoints(s)
+          const checkpoints = await bridge.persistence.loadCheckpoints(s)
           if (!checkpoints.some((c) => c.fingerprint === prefixInfo.fingerprint)) {
             try {
               let mcpServers: Array<{
@@ -4873,26 +4280,15 @@ export class SessionBridgeManager {
               if (forked?.sessionId) {
                 const forkId = String(forked.sessionId)
                 await proc.closeSession(forkId).catch(() => {})
-                const nextList = [
-                  ...checkpoints,
+                await bridge.persistence.appendCheckpoint(
+                  s,
                   {
                     fingerprint: prefixInfo.fingerprint,
                     acpSessionId: forkId,
                     createdAt: Date.now(),
                   },
-                ]
-                const evictedIds: string[] = []
-                while (nextList.length > MAX_REVERT_CHECKPOINTS) {
-                  const evicted = nextList.shift()
-                  if (evicted?.acpSessionId && evicted.acpSessionId !== acpSessionId) {
-                    evictedIds.push(evicted.acpSessionId)
-                  }
-                }
-                s.revertCheckpoints = nextList
-                await bridge.persistCheckpoints(s)
-                if (evictedIds.length > 0) {
-                  bridge.scheduleConversationClean(evictedIds)
-                }
+                  acpSessionId,
+                )
               }
             } catch {}
           }
@@ -4921,27 +4317,10 @@ export class SessionBridgeManager {
             ? buildTextOnlyHandoffPromptBlocks(options.prompt, { maxChars: 16_000 })
             : buildThinAcpPromptBlocks(options.prompt)
 
-        const turn: ActiveTurn = {
-          bufferedParts: [],
-          partSeq: 0,
-          activeNativeTools: new Map(),
-          backgroundNativeTools: new Map(),
-          deferredAskQuestions: new Map(),
-          deferredSudoCommands: new Map(),
-          deferredMcpWrappers: new Map(),
-          sudoSecretCallIds: new Set(),
-          pendingSudoFollowUpBlocks: [],
-          queuedSudoPromotedBlocks: [],
-          toolSuccessAnswers: new Map(),
-          relayedUpdateIds: new Set(),
-          pendingMcpCalls: new Map(),
-          dispatchedCallIds: new Set(),
-          inFlightPrompts: new Set(),
-          activePermissions: 0,
-          activeSudoRedirects: 0,
-          pendingSteerYield: bridge.hasPendingUserSteer(s),
-          promptSettled: false,
-        }
+        const turn = createActiveTurn(
+          bridge.hasPendingUserSteer(s),
+          prefixInfo.acpAssistantCount + 1,
+        )
         s.lastContextUsed = undefined
         s.procUsedForTurn = true
         s.activeTurn = turn
