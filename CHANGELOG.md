@@ -2,6 +2,12 @@
 
 All notable changes to `openchamber-antigravity-acp` are documented in this file.
 
+## [1.2.0] - 2026-12-27
+
+### Architecture, Resource Hygiene & Diagnostics
+- **Auxiliary Request Isolation, Concurrency Cap & Disk Hygiene (`src/auxiliary-runner.ts`)**: Extracted the `title` / `compaction` / `generate` subsystem into `AuxiliaryRequestRunner`, bounded concurrent auxiliary `agy acp` workers (`DEFAULT_MAX_CONCURRENT_AUXILIARY = 2`) with instant abort-while-queued cancellation, and reaped throwaway auxiliary conversation IDs via `cleanConversations` so `agy conversations list` never accumulates orphaned compaction entries.
+- **CLI `doctor` Live OpenCode Server RPC Probe (`bin/openchamber-antigravity-acp.mjs`)**: Added `--opencode-url` / `--opencode-username` / `--opencode-password` flags and automatic `$OPENCODE_CONFIG_DIR/service.json` daemon discovery to verify whether the running OpenCode server actually loaded `antigravity-acp` in memory (`200` active vs `404` restart needed vs `401` auth mismatch), with strict URL credential redaction.
+
 ## [1.1.1] - 2026-12-27
 
 ### CI & Packaging

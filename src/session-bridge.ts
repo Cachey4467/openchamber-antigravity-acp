@@ -58,6 +58,10 @@ import {
   type QuotaBucket,
 } from "./bridge-policy.js"
 import {
+  AuxiliaryRequestRunner,
+  DEFAULT_MAX_CONCURRENT_AUXILIARY,
+} from "./auxiliary-runner.js"
+import {
   CatalogAndHealthStore,
   resetSharedCatalogForTests,
 } from "./catalog-health-store.js"
@@ -69,7 +73,6 @@ import {
 import {
   ACP_PROVIDER_ID,
   API_ERROR_ABORT_PATTERN,
-  buildAuxiliaryPromptBlocks,
   buildTextOnlyHandoffPromptBlocks,
   buildThinAcpPromptBlocks,
   computePromptPrefixFingerprint,
@@ -78,7 +81,6 @@ import {
   extractUserBlocksAfterToolResults,
   hasCompactionMarker,
   hasUnseenNonAcpAssistantHistory,
-  isLocalStatusMessage,
   isSyntheticRestartAfterError,
   type SafeContextResource,
 } from "./history-sanitizer.js"
@@ -125,6 +127,7 @@ import type { AcpDiagnosticsReport, AcpQuotaUsage } from "./rpc.js"
 
 export {
   ACP_DEFAULT_CONTEXT_LIMIT,
+  DEFAULT_MAX_CONCURRENT_AUXILIARY,
   MAX_REVERT_CHECKPOINTS,
   extractMcpWrapperServerName,
   extractPermissionResources,
@@ -305,6 +308,7 @@ export class SessionBridgeManager {
   readonly mcpRelay: McpRelayServer
   private readonly healthStore: CatalogAndHealthStore
   private readonly persistence: SessionPersistenceStore
+  private readonly auxiliaryRunner: AuxiliaryRequestRunner
   private sessions = new Map<string, BridgeSession>()
   private onStateChanged?: (sessionID: string) => void
   private createProcFn: (options: AcpProcessOptions) => AcpProcess
@@ -365,6 +369,7 @@ export class SessionBridgeManager {
       readonly subagentIdleTtlMs?: number
       readonly warmedIdleTtlMs?: number
       readonly warmSpareTtlMs?: number
+      readonly maxConcurrentAuxiliary?: number
       readonly contextLimit?: number
       readonly promptInactivityTimeoutMs?: number
     },
@@ -448,6 +453,28 @@ export class SessionBridgeManager {
       cleanConversations: this.cleanConversationsFn,
       isDisposed: () => this.disposed,
       isCurrentSession: (s) => this.sessions.get(s.sessionID) === s,
+    })
+    this.auxiliaryRunner = new AuxiliaryRequestRunner({
+      defaultCwd,
+      promptInactivityTimeoutMs: this.promptInactivityTimeoutMs,
+      maxConcurrent: options?.maxConcurrentAuxiliary,
+      healthStore: this.healthStore,
+      createProc: (opts) => this.createProcFn(opts),
+      registerActiveProc: (proc) => {
+        this.activeProcs.add(proc)
+      },
+      unregisterActiveProc: (proc, intentional) => {
+        if (intentional) this.intentionallyDisposed.add(proc)
+        this.activeProcs.delete(proc)
+      },
+      cleanConversations: (ids) => {
+        this.persistence.scheduleConversationClean(ids)
+      },
+      resolveSessionCwd: (sessionID) => this.sessions.get(sessionID)?.cwd,
+      onSessionCompacted: (sessionID) => {
+        void this.handleSessionCompacted(sessionID)
+      },
+      isDisposed: () => this.disposed,
     })
     this.mcpRelay = new McpRelayServer({
       getTools: (sessionID) => {
@@ -1820,6 +1847,7 @@ export class SessionBridgeManager {
 
   async disposeAll(): Promise<void> {
     this.disposed = true
+    this.auxiliaryRunner.dispose()
     this.healthStore.abortDiscovery()
     this.clearWarmSpareTimer()
     // Let an in-flight spare warm settle, then dispose it so zero orphan procs leak.
@@ -3528,284 +3556,6 @@ export class SessionBridgeManager {
     this.notifyChanged(s.sessionID)
   }
 
-  /**
-   * Executes auxiliary OpenCode requests (`compaction`, `generate`, `title`) in
-   * an isolated throwaway ACP session with zero MCP tools and deny-all
-   * permissions so they never mutate or interrupt the primary session's
-   * `acpSessionId`, `activeTurn`, or revert checkpoints.
-   */
-  private async runAuxiliaryRequest(input: {
-    readonly sessionID: string
-    readonly modelID: string
-    readonly variant?: string
-    readonly requestKind: string
-    readonly options: LanguageModelV3CallOptions
-  }): Promise<{ stream: ReadableStream<LanguageModelV3StreamPart> }> {
-    const { sessionID, modelID, variant, requestKind, options } = input
-    if (requestKind === "title") {
-      // Avoid burning an ACP turn just for image-only or empty title fallback.
-      let fallback = "Untitled Session"
-      for (const msg of options.prompt) {
-        if (msg.role !== "user") continue
-        const text = msg.content
-          .filter((p): p is { type: "text"; text: string } => p.type === "text" && typeof p.text === "string")
-          .map((p) => p.text)
-          .join(" ")
-          .replace(/\s+/g, " ")
-          .trim()
-        if (text) {
-          fallback = text.length > 60 ? `${text.slice(0, 57)}...` : text
-          break
-        }
-      }
-      return { stream: this.createImmediateTextStream(fallback, "title_fallback") }
-    }
-
-    await this.healthStore.loadPersistedCooldown()
-    const activeCooldown = this.healthStore.cooldownForModel(modelID)
-    if (activeCooldown) {
-      const secs = Math.ceil((activeCooldown.until - Date.now()) / 1000)
-      return {
-        stream: this.createImmediateTextStream(
-          `Antigravity ACP cooldown active (${secs}s remaining) after upstream API error (${activeCooldown.reason}).`,
-          "circuit_open",
-        ),
-      }
-    }
-
-    const s = this.sessions.get(sessionID)
-    const cwd = s?.cwd ?? this.defaultCwd
-    const auxBlocks = buildAuxiliaryPromptBlocks(options.prompt)
-    const target = resolveAcpModelTarget(this.healthStore.getModels(), modelID, variant)
-
-    let partSeq = 0
-    let openTextId: string | undefined
-    let openReasoningId: string | undefined
-    let finished = false
-    let auxSessionId: string | undefined
-    let auxProc: AcpProcess | undefined
-    let controllerRef: ReadableStreamDefaultController<LanguageModelV3StreamPart> | undefined
-
-    const closeBlocks = (ctrl: ReadableStreamDefaultController<LanguageModelV3StreamPart>) => {
-      if (openReasoningId) {
-        ctrl.enqueue({
-          type: "reasoning-end",
-          id: openReasoningId,
-          providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
-        })
-        openReasoningId = undefined
-      }
-      if (openTextId) {
-        ctrl.enqueue({
-          type: "text-end",
-          id: openTextId,
-          providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
-        })
-        openTextId = undefined
-      }
-    }
-
-    const cleanupProc = async () => {
-      const p = auxProc
-      const sid = auxSessionId
-      auxProc = undefined
-      auxSessionId = undefined
-      if (!p) return
-      this.intentionallyDisposed.add(p)
-      this.activeProcs.delete(p)
-      if (!p.isClosed && sid) {
-        await p.closeSession(sid).catch(() => {})
-      }
-      await p.dispose().catch(() => {})
-    }
-
-    const stream = new ReadableStream<LanguageModelV3StreamPart>({
-      start: (controller) => {
-        controllerRef = controller
-        controller.enqueue({ type: "stream-start", warnings: [] })
-
-        if (this.disposed || options.abortSignal?.aborted) {
-          finished = true
-          try {
-            controller.enqueue({
-              type: "error",
-              error: new Error(this.disposed ? "Antigravity ACP plugin disposed" : "Aborted"),
-            })
-            controller.close()
-          } catch {}
-          controllerRef = undefined
-          return
-        }
-
-        const proc = this.createProcFn({
-          cwd,
-          dangerouslySkipPermissions: false,
-          promptInactivityTimeoutMs: this.promptInactivityTimeoutMs,
-          onUpdate: (_sid, update) => {
-            if (finished || !controllerRef) return
-            const kind = update.sessionUpdate
-            if (kind === "agent_thought_chunk") {
-              const text = (update.content as any)?.text
-              if (typeof text !== "string" || !text) return
-              if (openTextId) {
-                controllerRef.enqueue({
-                  type: "text-end",
-                  id: openTextId,
-                  providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
-                })
-                openTextId = undefined
-              }
-              if (!openReasoningId) {
-                openReasoningId = `aux_r_${++partSeq}`
-                controllerRef.enqueue({
-                  type: "reasoning-start",
-                  id: openReasoningId,
-                  providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
-                })
-              }
-              controllerRef.enqueue({ type: "reasoning-delta", id: openReasoningId, delta: text })
-            } else if (kind === "agent_message_chunk") {
-              const text = (update.content as any)?.text
-              if (typeof text !== "string" || !text) return
-              const auxBanner = extractStreamedApiErrorBanner(text)
-              if (auxBanner) {
-                finished = true
-                this.healthStore.tripCircuitBreaker(
-                  auxBanner,
-                  isGlobalBreakerError(auxBanner) ? "global" : quotaBucketForModel(modelID),
-                )
-                if (auxSessionId && !proc.isClosed) {
-                  proc.notifyCancel(auxSessionId)
-                }
-                ;(proc as any).killImmediate?.()
-                try {
-                  closeBlocks(controllerRef)
-                  controllerRef.enqueue({ type: "error", error: new Error(auxBanner) })
-                  controllerRef.close()
-                } catch {}
-                controllerRef = undefined
-                void cleanupProc()
-                return
-              }
-              if (openReasoningId) {
-                controllerRef.enqueue({
-                  type: "reasoning-end",
-                  id: openReasoningId,
-                  providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
-                })
-                openReasoningId = undefined
-              }
-              if (!openTextId) {
-                openTextId = `aux_t_${++partSeq}`
-                controllerRef.enqueue({
-                  type: "text-start",
-                  id: openTextId,
-                  providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
-                })
-              }
-              controllerRef.enqueue({ type: "text-delta", id: openTextId, delta: text })
-            }
-          },
-          onPermissionRequest: async () => ({ outcome: "cancelled" as const }),
-          onExit: () => {
-            this.activeProcs.delete(proc)
-          },
-        })
-        auxProc = proc
-        this.activeProcs.add(proc)
-
-        const onAbort = () => {
-          if (finished) return
-          finished = true
-          if (auxSessionId && !proc.isClosed) {
-            proc.notifyCancel(auxSessionId)
-          }
-          try {
-            controllerRef?.enqueue({ type: "error", error: new Error("Aborted") })
-            controllerRef?.close()
-          } catch {}
-          controllerRef = undefined
-          void cleanupProc()
-        }
-        options.abortSignal?.addEventListener("abort", onAbort, { once: true })
-
-        void (async () => {
-          try {
-            await proc.initialize()
-            try {
-              await proc.authenticate()
-            } catch (err) {
-              const msg = err instanceof Error ? err.message : String(err)
-              if (!/already (authenticated|logged in|signed in)/i.test(msg)) throw err
-            }
-            const sess = await proc.newSession({ cwd, mcpServers: [] })
-            if (!sess?.sessionId) throw new Error("Auxiliary ACP session returned empty sessionId")
-            auxSessionId = String(sess.sessionId)
-            await proc.setMode(auxSessionId, "plan").catch(() => {})
-            try {
-              await proc.setModel(auxSessionId, target.acpModelId)
-            } catch {
-              await proc.setConfigOption(auxSessionId, "model", target.baseModelId).catch(() => {})
-              if (target.thoughtLevel) {
-                await proc
-                  .setConfigOption(auxSessionId, "thought_level", target.thoughtLevel)
-                  .catch(() => {})
-              }
-            }
-            const res = await proc.prompt(auxSessionId, auxBlocks, { signal: options.abortSignal })
-            if (finished || !controllerRef) return
-            finished = true
-            closeBlocks(controllerRef)
-            const stopReason = res?.stopReason
-            const unified: LanguageModelV3FinishReason["unified"] =
-              stopReason === "max_tokens" ? "length" : "stop"
-            if (requestKind === "compaction") {
-              void this.handleSessionCompacted(sessionID)
-            }
-            controllerRef.enqueue({
-              type: "finish",
-              finishReason: { unified, raw: stopReason ?? "end_turn" },
-              usage: buildUsage(res?.usage),
-              providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
-            })
-            controllerRef.close()
-            controllerRef = undefined
-          } catch (err) {
-            if (finished || !controllerRef) return
-            finished = true
-            const error = err instanceof Error ? err : new Error(String(err))
-            if (API_ERROR_ABORT_PATTERN.test(error.message)) {
-              this.healthStore.tripCircuitBreaker(
-                error.message,
-                isGlobalBreakerError(error.message) ? "global" : quotaBucketForModel(modelID),
-              )
-            }
-            try {
-              controllerRef.enqueue({ type: "error", error })
-              controllerRef.close()
-            } catch {}
-            controllerRef = undefined
-          } finally {
-            options.abortSignal?.removeEventListener("abort", onAbort)
-            await cleanupProc()
-          }
-        })()
-      },
-      cancel: () => {
-        if (!finished) {
-          finished = true
-          if (auxProc && auxSessionId && !auxProc.isClosed) {
-            auxProc.notifyCancel(auxSessionId)
-          }
-          controllerRef = undefined
-          void cleanupProc()
-        }
-      },
-    })
-
-    return { stream }
-  }
-
   private createImmediateTextStream(
     text: string,
     rawFinish: string,
@@ -3868,7 +3618,7 @@ export class SessionBridgeManager {
         // Isolate auxiliary requests (`compaction`, `generate`, `title`) so they
         // never clobber the main session's `acpSessionId`, `activeTurn`, or checkpoints.
         if (requestKind === "compaction" || requestKind === "generate" || requestKind === "title") {
-          return bridge.runAuxiliaryRequest({
+          return bridge.auxiliaryRunner.run({
             sessionID,
             modelID,
             variant,

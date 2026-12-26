@@ -358,10 +358,185 @@ function extractSemver(raw) {
   return m?.[1] ?? null
 }
 
+function normalizeProbeHost(rawHost) {
+  const h = String(rawHost ?? "").trim()
+  if (!h || h === "0.0.0.0" || h === "::" || h === "[::]") return "127.0.0.1"
+  if (h.includes(":") && !h.startsWith("[")) return `[${h}]`
+  return h
+}
+
+export function resolveLiveOpenCodeTarget({
+  configDir,
+  opencodeUrl = "",
+  opencodeUsername = "",
+  opencodePassword = "",
+  env = process.env,
+} = {}) {
+  const rawExplicitUrl = String(opencodeUrl || env.OPENCODE_SERVER_URL || "").trim()
+  const fallbackUser =
+    String(opencodeUsername || env.OPENCODE_SERVER_USERNAME || "opencode").trim() || "opencode"
+  const fallbackPass = String(
+    opencodePassword || env.OPENCODE_SERVER_PASSWORD || env.OPENCODE_PASSWORD || "",
+  )
+
+  if (rawExplicitUrl) {
+    let parsed
+    try {
+      parsed = new URL(rawExplicitUrl)
+    } catch {
+      return {
+        explicit: true,
+        invalidUrl: rawExplicitUrl.replace(/\/\/[^/@]+@/, "//"),
+      }
+    }
+    const urlUser = parsed.username ? decodeURIComponent(parsed.username) : ""
+    const urlPass = parsed.password ? decodeURIComponent(parsed.password) : ""
+    parsed.username = ""
+    parsed.password = ""
+    const cleanBase = parsed.toString().replace(/\/+$/, "")
+    return {
+      explicit: true,
+      baseUrl: cleanBase,
+      safeUrl: cleanBase,
+      username: urlUser || fallbackUser,
+      password: urlPass || fallbackPass,
+    }
+  }
+
+  if (!configDir) return null
+  const serviceFile = path.join(configDir, "service.json")
+  if (!fs.existsSync(serviceFile)) return null
+  try {
+    const svc = JSON.parse(fs.readFileSync(serviceFile, "utf8"))
+    const port = Number(svc?.port)
+    if (!Number.isInteger(port) || port <= 0 || port > 65535) return null
+    const host = normalizeProbeHost(svc?.hostname)
+    const baseUrl = `http://${host}:${port}`
+    const username = String(svc?.username || fallbackUser).trim() || "opencode"
+    const password =
+      typeof svc?.password === "string" && svc.password.length > 0 ? svc.password : fallbackPass
+    return {
+      explicit: false,
+      baseUrl,
+      safeUrl: baseUrl,
+      username,
+      password,
+    }
+  } catch {
+    return null
+  }
+}
+
+export async function probeLiveOpenCodeRpc(target, fetchImpl = globalThis.fetch) {
+  if (!target) return null
+  if (target.invalidUrl) {
+    return {
+      id: "opencode-live-rpc",
+      label: "Live OpenCode Server",
+      status: "fail",
+      detail: `Invalid --opencode-url "${target.invalidUrl}"`,
+      hint: "Pass a full HTTP(S) URL such as http://127.0.0.1:49375.",
+    }
+  }
+  if (typeof fetchImpl !== "function") return null
+
+  const headers = { "Content-Type": "application/json" }
+  if (target.password) {
+    const basic = Buffer.from(`${target.username}:${target.password}`, "utf8").toString("base64")
+    headers.Authorization = `Basic ${basic}`
+  }
+
+  let res
+  try {
+    res = await fetchImpl(`${target.baseUrl}/api/rpc/antigravity-acp/getDiagnostics`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ input: { forceUsage: false } }),
+      signal: AbortSignal.timeout(5_000),
+    })
+  } catch (err) {
+    const msg = (err instanceof Error ? err.message : String(err)).slice(0, 140)
+    return {
+      id: "opencode-live-rpc",
+      label: "Live OpenCode Server",
+      status: target.explicit ? "fail" : "warn",
+      detail: target.explicit
+        ? `Could not connect to ${target.safeUrl} (${msg})`
+        : `No running daemon responded at ${target.safeUrl} (discovered from service.json)`,
+      hint: 'Start OpenCode ("opencode service start" or "opencode serve") or verify --opencode-url.',
+    }
+  }
+
+  if (res.status === 401 || res.status === 403) {
+    return {
+      id: "opencode-live-rpc",
+      label: "Live OpenCode Server",
+      status: target.explicit ? "fail" : "warn",
+      detail: `OpenCode server at ${target.safeUrl} rejected Basic Auth (HTTP ${res.status})`,
+      hint: "Pass --opencode-password (or verify credentials in service.json).",
+    }
+  }
+
+  if (res.status === 404) {
+    return {
+      id: "opencode-live-rpc",
+      label: "Live OpenCode Server",
+      status: "warn",
+      detail: `OpenCode server at ${target.safeUrl} is running, but antigravity-acp is not loaded in memory (HTTP 404)`,
+      hint: 'Run "opencode service restart" so the running daemon activates the registered plugin.',
+    }
+  }
+
+  const text = await res.text().catch(() => "")
+  let parsed = null
+  try {
+    parsed = text ? JSON.parse(text) : null
+  } catch {
+    parsed = null
+  }
+
+  if (!res.ok) {
+    return {
+      id: "opencode-live-rpc",
+      label: "Live OpenCode Server",
+      status: target.explicit ? "fail" : "warn",
+      detail: `OpenCode server at ${target.safeUrl} returned HTTP ${res.status}`,
+      hint: 'Inspect OpenCode server logs or run "/agy-doctor" inside an active session.',
+    }
+  }
+
+  const report =
+    parsed && typeof parsed === "object" && "output" in parsed && parsed.output
+      ? parsed.output
+      : parsed
+  const overall = report?.overall
+  const ver = report?.pluginVersion ? `v${report.pluginVersion}` : "loaded"
+  const models =
+    typeof report?.catalog?.modelCount === "number" ? `${report.catalog.modelCount} models` : ""
+  const status = overall === "error" ? "fail" : overall === "degraded" ? "warn" : "pass"
+  const checks = Array.isArray(report?.checks) ? report.checks : []
+  const alertCheck =
+    checks.find((c) => c?.status === "fail") || checks.find((c) => c?.status === "warn")
+
+  return {
+    id: "opencode-live-rpc",
+    label: "Live OpenCode Server",
+    status,
+    detail: [`Connected (${target.safeUrl})`, `plugin ${ver} active in memory`, models]
+      .filter(Boolean)
+      .join(" · "),
+    hint: status === "pass" ? null : (alertCheck?.hint ?? alertCheck?.detail ?? null),
+  }
+}
+
 export async function runCliDoctor({
   configDir,
   agyBin = "",
   opencodeBin = "",
+  opencodeUrl = "",
+  opencodeUsername = "",
+  opencodePassword = "",
+  fetchImpl = globalThis.fetch,
   env = process.env,
   platform = process.platform,
 } = {}) {
@@ -528,6 +703,19 @@ export async function runCliDoctor({
     })
   }
 
+  // 5. Optional Live OpenCode Server RPC probe (explicit --opencode-url or auto-discovered service.json)
+  const liveTarget = resolveLiveOpenCodeTarget({
+    configDir: resolvedConfigDir,
+    opencodeUrl,
+    opencodeUsername,
+    opencodePassword,
+    env,
+  })
+  if (liveTarget) {
+    const liveCheck = await probeLiveOpenCodeRpc(liveTarget, fetchImpl)
+    if (liveCheck) checks.push(liveCheck)
+  }
+
   const hasFail = checks.some((c) => c.status === "fail")
   const hasWarn = checks.some((c) => c.status === "warn")
   const overall = hasFail ? "error" : hasWarn ? "degraded" : "healthy"
@@ -572,7 +760,7 @@ function printHelp() {
       `openchamber-antigravity-acp v${pkg.version}`,
       "",
       "Usage:",
-      "  openchamber-antigravity-acp doctor [--config-dir <dir>] [--agy-bin <path>] [--json]",
+      "  openchamber-antigravity-acp doctor [--config-dir <dir>] [--agy-bin <path>] [--opencode-url <url>] [--opencode-password <pw>] [--json]",
       "  openchamber-antigravity-acp setup [--config-dir <dir>] [--mode <auto|accept-edits|ask|plan>] [--bridge <codemode|pure-acp>] [--local] [--dry-run] [--json]",
       "  openchamber-antigravity-acp pack-extension [--out <path.zip>] [--json]",
       "",
@@ -594,6 +782,11 @@ export async function runCli(argv = process.argv.slice(2)) {
       configDir: typeof flags["config-dir"] === "string" ? flags["config-dir"] : undefined,
       agyBin: typeof flags["agy-bin"] === "string" ? flags["agy-bin"] : "",
       opencodeBin: typeof flags["opencode-bin"] === "string" ? flags["opencode-bin"] : "",
+      opencodeUrl: typeof flags["opencode-url"] === "string" ? flags["opencode-url"] : "",
+      opencodeUsername:
+        typeof flags["opencode-username"] === "string" ? flags["opencode-username"] : "",
+      opencodePassword:
+        typeof flags["opencode-password"] === "string" ? flags["opencode-password"] : "",
     })
     if (flags.json) {
       process.stdout.write(`${JSON.stringify(report, null, 2)}\n`)
