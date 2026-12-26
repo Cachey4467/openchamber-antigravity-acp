@@ -218,6 +218,7 @@ describe("ACP sudo -> openchamber_secret bridge round-trip", () => {
     let resolveCancelledPrimary: ((res: any) => void) | undefined
 
     const bridge = new SessionBridgeManager(ctx, "/tmp/opencode/agy_sudo_secret_test", undefined, {
+      platform: "linux",
       createProc: (opts: AcpProcessOptions) =>
         ({
           isClosed: false,
@@ -369,6 +370,7 @@ describe("ACP sudo -> openchamber_secret bridge round-trip", () => {
     let rejectCancelledPrimary: ((err: Error) => void) | undefined
 
     const bridge = new SessionBridgeManager(ctx, "/tmp/opencode/agy_sudo_secret_test", undefined, {
+      platform: "linux",
       createProc: (opts: AcpProcessOptions) =>
         ({
           isClosed: false,
@@ -475,6 +477,7 @@ describe("ACP sudo -> openchamber_secret bridge round-trip", () => {
     let promptCount = 0
 
     const bridge = new SessionBridgeManager(ctx, "/tmp/opencode/agy_sudo_secret_test", undefined, {
+      platform: "linux",
       createProc: (opts: AcpProcessOptions) =>
         ({
           isClosed: false,
@@ -607,6 +610,7 @@ describe("ACP sudo -> openchamber_secret bridge round-trip", () => {
     let planPermOutcome: AcpPermissionOutcome | undefined
 
     const bridge = new SessionBridgeManager(ctx, "/tmp/opencode/agy_sudo_secret_test", undefined, {
+      platform: "linux",
       createProc: (opts: AcpProcessOptions) =>
         ({
           isClosed: false,
@@ -698,6 +702,7 @@ describe("ACP sudo -> openchamber_secret bridge round-trip", () => {
     })
 
     const bridge = new SessionBridgeManager(ctx, "/tmp/opencode/agy_sudo_secret_test", undefined, {
+      platform: "linux",
       createProc: (opts: AcpProcessOptions) =>
         ({
           isClosed: false,
@@ -765,6 +770,7 @@ describe("ACP sudo -> openchamber_secret bridge round-trip", () => {
     let resolvePrimary: ((res: any) => void) | undefined
 
     const bridge = new SessionBridgeManager(ctx, "/tmp/opencode/agy_sudo_secret_test", undefined, {
+      platform: "linux",
       createProc: (opts: AcpProcessOptions) =>
         ({
           isClosed: false,
@@ -861,6 +867,7 @@ describe("ACP sudo -> openchamber_secret bridge round-trip", () => {
     let normalCmdOutcome: AcpPermissionOutcome | undefined
 
     const bridge = new SessionBridgeManager(ctx, "/tmp/opencode/agy_sudo_secret_test", undefined, {
+      platform: "linux",
       createProc: (opts: AcpProcessOptions) =>
         ({
           isClosed: false,

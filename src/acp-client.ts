@@ -492,6 +492,29 @@ function registerLiveAcpProcess(proc: AcpProcess): void {
   }
 }
 
+export function buildWindowsSpawnInvocation(
+  binary: string,
+  args: readonly string[],
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): {
+  readonly command: string
+  readonly args: string[]
+  readonly windowsVerbatimArguments?: boolean
+} {
+  if (platform === "win32" && /\.(?:cmd|bat)$/i.test(binary)) {
+    const quoteCmd = (arg: string): string => `"${arg.replace(/"/g, '""')}"`
+    const comspec = env.ComSpec || env.COMSPEC || "cmd.exe"
+    const cmdLine = `"${[quoteCmd(binary), ...args.map(quoteCmd)].join(" ")}"`
+    return {
+      command: comspec,
+      args: ["/d", "/s", "/c", cmdLine],
+      windowsVerbatimArguments: true,
+    }
+  }
+  return { command: binary, args: [...args] }
+}
+
 export class AcpProcess {
   private proc: ChildProcessWithoutNullStreams
   private nextId = 1
@@ -515,12 +538,14 @@ export class AcpProcess {
 
     const binary = options.binaryPath ?? resolveAgyBinary()
     this.binary = binary
-    this.proc = spawn(binary, args, {
+    const inv = buildWindowsSpawnInvocation(binary, args)
+    this.proc = spawn(inv.command, inv.args, {
       cwd: options.cwd,
       stdio: ["pipe", "pipe", "pipe"],
       env: buildAgySpawnEnv(),
       detached: process.platform !== "win32",
       windowsHide: true,
+      ...(inv.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
     })
     registerLiveAcpProcess(this)
     this.proc.once("exit", () => {

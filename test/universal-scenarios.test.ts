@@ -6,6 +6,7 @@ import { Effect } from "effect"
 import {
   AcpProcess,
   buildAgySpawnEnv,
+  buildWindowsSpawnInvocation,
   resolveAgyBinary,
 } from "../src/acp-client.js"
 import {
@@ -355,6 +356,20 @@ describe("Universal Scenario 2: Cross-Platform OS Matrix (Windows win32 vs Linux
     )
     expect(apiKeyEnv.GEMINI_API_KEY).toBe("explicit-dev-key")
     expect(resolveAgyBinary({ AGY_BIN: "/custom/path/agy" })).toBe("/custom/path/agy")
+
+    const cmdInv = buildWindowsSpawnInvocation(
+      "C:\\Program Files\\Antigravity\\bin\\agy.cmd",
+      ["acp", "--stdio"],
+      "win32",
+      { ComSpec: "C:\\Windows\\System32\\cmd.exe" },
+    )
+    expect(cmdInv.command).toBe("C:\\Windows\\System32\\cmd.exe")
+    expect(cmdInv.windowsVerbatimArguments).toBe(true)
+    expect(cmdInv.args.slice(0, 3)).toEqual(["/d", "/s", "/c"])
+
+    const exeInv = buildWindowsSpawnInvocation("C:\\agy.exe", ["acp"], "win32")
+    expect(exeInv.command).toBe("C:\\agy.exe")
+    expect(exeInv.windowsVerbatimArguments).toBeUndefined()
   })
 })
 
@@ -396,7 +411,14 @@ rl.on("line", (line) => {
       { mode: 0o755 },
     )
 
-    const procs = [1, 2, 3].map(() => new AcpProcess({ cwd: tmpDir, binaryPath: fakeAgyScript }))
+    let binaryToSpawn = fakeAgyScript
+    if (process.platform === "win32") {
+      const fakeAgyCmd = path.join(tmpDir, "fake-agy.cmd")
+      fs.writeFileSync(fakeAgyCmd, `@"${process.execPath}" "${fakeAgyScript}" %*\r\n`)
+      binaryToSpawn = fakeAgyCmd
+    }
+
+    const procs = [1, 2, 3].map(() => new AcpProcess({ cwd: tmpDir, binaryPath: binaryToSpawn }))
     try {
       await Promise.all(procs.map((p) => p.initialize()))
       await Promise.all(procs.map((p) => p.authenticate({ methodId: "oauth-personal" })))

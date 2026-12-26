@@ -13,6 +13,7 @@ import {
   AgyNotFoundError,
   FALLBACK_MODELS,
   buildModelCatalog,
+  buildWindowsSpawnInvocation,
   discoverAcpModels,
   resolveAcpModelTarget,
   resolveAgyBinary,
@@ -1015,10 +1016,20 @@ export class SessionBridgeManager {
         : (ids) => {
             if (ids.length === 0) return
             try {
+              const inv = buildWindowsSpawnInvocation(resolveAgyBinary(), [
+                "conversations",
+                "clean",
+                "--yes",
+                ...ids,
+              ])
               execFile(
-                resolveAgyBinary(),
-                ["conversations", "clean", "--yes", ...ids],
-                { timeout: 15_000, windowsHide: true },
+                inv.command,
+                inv.args,
+                {
+                  timeout: 15_000,
+                  windowsHide: true,
+                  ...(inv.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+                },
                 () => {},
               )
             } catch {}
