@@ -426,7 +426,7 @@ rl.on("line", (line) => {
       expect(observedMax).toBe(1)
     } finally {
       await Promise.all(procs.map((p) => p.dispose()))
-      fs.rmSync(tmpDir, { recursive: true, force: true })
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
     }
   })
 })

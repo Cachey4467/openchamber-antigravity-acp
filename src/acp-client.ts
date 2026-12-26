@@ -526,6 +526,7 @@ export class AcpProcess {
   private closed = false
   private exitNotified = false
   private binary: string
+  private pendingTreeKill?: Promise<void>
 
   constructor(private readonly options: AcpProcessOptions) {
     const args = ["acp", "--stdio", "--process-per-session"]
@@ -648,15 +649,32 @@ export class AcpProcess {
       return
     }
     if (process.platform === "win32") {
-      if (sig === "SIGKILL") {
+      // Windows has no graceful POSIX SIGTERM; `proc.kill()` terminates only the
+      // top-level PID (such as `cmd.exe` or `agy.exe`) and strands `agy --worker`
+      // grandchildren holding workspace directory handles. Always kill the full
+      // child tree via `taskkill /T /F` after closing stdin.
+      this.pendingTreeKill = new Promise<void>((resolve) => {
         try {
-          execFile("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, () => {})
-          return
-        } catch {}
-      }
-      try {
-        this.proc.kill(sig)
-      } catch {}
+          execFile(
+            "taskkill",
+            ["/PID", String(pid), "/T", "/F"],
+            { windowsHide: true, timeout: 4_000 },
+            (err) => {
+              if (err && this.proc.exitCode === null && this.proc.signalCode === null) {
+                try {
+                  this.proc.kill()
+                } catch {}
+              }
+              resolve()
+            },
+          )
+        } catch {
+          try {
+            this.proc.kill()
+          } catch {}
+          resolve()
+        }
+      })
       return
     }
     try {
@@ -1115,6 +1133,15 @@ export class AcpProcess {
       this.proc.once("exit", done)
       this.proc.once("close", done as (...args: any[]) => void)
     })
+    if (this.pendingTreeKill) {
+      await Promise.race([
+        this.pendingTreeKill,
+        new Promise<void>((r) => {
+          const t = setTimeout(r, 1_500)
+          t.unref?.()
+        }),
+      ])
+    }
   }
 }
 
