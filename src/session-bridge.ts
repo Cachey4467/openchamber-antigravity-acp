@@ -13,13 +13,10 @@ import {
   AcpInactivityTimeoutError,
   AcpProcess,
   AgyNotFoundError,
-  FALLBACK_MODELS,
-  buildModelCatalog,
   buildWindowsSpawnInvocation,
   discoverAcpModels,
   queryAgyQuotaUsage,
   queryAgyVersion,
-  resolveAcpAuthMethod,
   resolveAcpModelTarget,
   resolveAgyBinary,
   resolvePromptInactivityTimeoutMs,
@@ -34,6 +31,41 @@ import {
   type AcpSessionUpdate,
   type AgyVersionProbe,
 } from "./acp-client.js"
+import {
+  ACP_DEFAULT_CONTEXT_LIMIT,
+  LAZY_MCP_WRAPPER_TOOLS,
+  MIN_VALID_CONTEXT_LIMIT,
+  buildDescriptors,
+  buildHostMcpInstructions,
+  buildUsage,
+  extractMcpWrapperServerName,
+  extractPermissionResources,
+  extractToolContentText,
+  hasRestrictiveSessionPermissions,
+  isGlobalBreakerError,
+  isReadOnlyAgent,
+  isRecoverableConversationLockError,
+  isRelayedOcToolCall,
+  isTerminalToolStatus,
+  mapAgyToolToOpenCodePermissionAction,
+  parseContextLimit,
+  parseDefaultAcpMode,
+  parseDefaultCodeMode,
+  parseOptionalTimeoutOption,
+  quotaBucketForModel,
+  type AcpMode,
+  type CooldownBucket,
+  type QuotaBucket,
+} from "./bridge-policy.js"
+import {
+  CatalogAndHealthStore,
+  resetSharedCatalogForTests,
+} from "./catalog-health-store.js"
+import {
+  buildElicitationAnswerContent,
+  parseElicitationQuestions,
+  parseQuestionToolResultText,
+} from "./elicitation-bridge.js"
 import {
   ACP_PROVIDER_ID,
   API_ERROR_ABORT_PATTERN,
@@ -70,10 +102,25 @@ import {
   parseSudoSecretCommand,
   type ParsedSudoSecretCommand,
 } from "./sudo-secret.js"
-import type { AcpDiagnosticCheck, AcpDiagnosticsReport, AcpQuotaUsage } from "./rpc.js"
-import { PLUGIN_VERSION } from "./version.js"
+import type { AcpDiagnosticsReport, AcpQuotaUsage } from "./rpc.js"
 
-export type AcpMode = "auto" | "accept-edits" | "default" | "plan"
+export {
+  ACP_DEFAULT_CONTEXT_LIMIT,
+  extractMcpWrapperServerName,
+  extractPermissionResources,
+  hasRestrictiveSessionPermissions,
+  isReadOnlyAgent,
+  isRecoverableConversationLockError,
+  isRelayedOcToolCall,
+  mapAgyToolToOpenCodePermissionAction,
+  parseContextLimit,
+  parseDefaultAcpMode,
+  parseDefaultCodeMode,
+  quotaBucketForModel,
+  resetSharedCatalogForTests,
+  type AcpMode,
+  type QuotaBucket,
+}
 
 class PluginDisposedError extends Error {
   constructor() {
@@ -93,183 +140,6 @@ class StaleAcpStartError extends Error {
     super("ACP session start superseded by a mode change; retrying")
     this.name = "StaleAcpStartError"
   }
-}
-
-const NATIVE_SHADOWED_TOOLS = new Set([
-  "read",
-  "write",
-  "edit",
-  "multiedit",
-  "apply_patch",
-  "bash",
-  "shell",
-  "grep",
-  "glob",
-  "ls",
-  "list",
-])
-
-/**
- * Antigravity CLI v1.5+ registers lazy MCP tools behind these native wrapper
- * tools instead of eager `mcp_oc_*` names.
- */
-const LAZY_MCP_WRAPPER_TOOLS = new Set([
-  "call_mcp_tool",
-  "list_resources",
-  "read_resource",
-])
-
-export function extractMcpWrapperServerName(rawInput: unknown): string | undefined {
-  let obj: any = rawInput
-  if (typeof obj === "string") {
-    try {
-      obj = JSON.parse(obj)
-    } catch {
-      return undefined
-    }
-  }
-  if (!obj || typeof obj !== "object") return undefined
-  const candidate = obj.ServerName ?? obj.serverName ?? obj.server
-  return typeof candidate === "string" && candidate.trim() ? candidate.trim() : undefined
-}
-
-/**
- * Detects whether an ACP tool call targets our in-process `"oc"` MCP relay
- * (either eager `mcp_oc_*` / `mcp__oc__*` or `agy` v1.5+ lazy wrappers
- * `call_mcp_tool` / `list_resources` / `read_resource` with `ServerName: "oc"`).
- */
-export function isRelayedOcToolCall(name: string, rawInput: unknown): boolean {
-  const trimmed = name.trim()
-  if (trimmed.startsWith("mcp_oc_") || trimmed.startsWith("mcp__oc__")) return true
-  const base = trimmed.startsWith("acp_") ? trimmed.slice(4) : trimmed
-  if (LAZY_MCP_WRAPPER_TOOLS.has(base)) {
-    return extractMcpWrapperServerName(rawInput) === "oc"
-  }
-  return false
-}
-
-export function mapAgyToolToOpenCodePermissionAction(toolName: string, kind?: string): string {
-  const normalizedName = toolName.trim().toLowerCase().replace(/^acp_/, "")
-  const normalizedKind = (kind ?? "").trim().toLowerCase()
-
-  if (
-    normalizedName === "read_file" ||
-    normalizedName === "view_file" ||
-    normalizedName === "view_file_outline" ||
-    normalizedName === "view_code_item" ||
-    normalizedName === "list_dir" ||
-    normalizedName === "read" ||
-    normalizedKind === "read"
-  ) {
-    return "read"
-  }
-  if (normalizedName === "grep_search" || normalizedName === "grep") {
-    return "grep"
-  }
-  if (normalizedName === "find_by_name" || normalizedName === "glob") {
-    return "glob"
-  }
-  if (normalizedKind === "search") {
-    return "grep"
-  }
-  if (
-    normalizedName === "edit_file" ||
-    normalizedName === "write_file" ||
-    normalizedName === "write_to_file" ||
-    normalizedName === "replace_file_content" ||
-    normalizedName === "multi_replace_file_content" ||
-    normalizedName === "apply_patch" ||
-    normalizedName === "edit" ||
-    normalizedName === "write" ||
-    normalizedKind === "edit" ||
-    normalizedKind === "write" ||
-    normalizedKind === "delete" ||
-    normalizedKind === "move"
-  ) {
-    return "edit"
-  }
-  if (
-    normalizedName === "run_command" ||
-    normalizedName === "execute_command" ||
-    normalizedName === "send_command_input" ||
-    normalizedName === "command_status" ||
-    normalizedName === "shell" ||
-    normalizedName === "bash" ||
-    normalizedKind === "execute"
-  ) {
-    return "shell"
-  }
-  if (
-    normalizedName === "read_url_content" ||
-    normalizedName === "fetch_url" ||
-    normalizedName === "webfetch" ||
-    normalizedKind === "fetch"
-  ) {
-    return "webfetch"
-  }
-  if (normalizedName === "search_web" || normalizedName === "websearch") {
-    return "websearch"
-  }
-  return `antigravity.${normalizedKind || normalizedName || "unknown"}`
-}
-
-export function extractPermissionResources(
-  toolCall: AcpPermissionRequestParams["toolCall"],
-  fallbackTitle: string,
-): string[] {
-  const resources: string[] = []
-  if (Array.isArray(toolCall?.locations)) {
-    for (const loc of toolCall.locations) {
-      if (loc?.path) resources.push(loc.path)
-    }
-  }
-  if (resources.length === 0 && toolCall?.rawInput !== undefined) {
-    let obj: any = toolCall.rawInput
-    if (typeof obj === "string") {
-      try {
-        obj = JSON.parse(obj)
-      } catch {
-        obj = undefined
-      }
-    }
-    if (obj && typeof obj === "object") {
-      const candidateKeys = [
-        "CommandLine",
-        "command",
-        "cmd",
-        "TargetFile",
-        "Path",
-        "AbsolutePath",
-        "DirectoryPath",
-        "SearchPath",
-        "filePath",
-        "path",
-        "Url",
-        "url",
-        "Query",
-        "query",
-      ] as const
-      for (const key of candidateKeys) {
-        const val = obj[key]
-        if (typeof val === "string" && val.trim()) {
-          resources.push(val.trim())
-          break
-        }
-      }
-    }
-  }
-  if (resources.length === 0) resources.push(fallbackTitle)
-  return resources
-}
-
-export function hasRestrictiveSessionPermissions(rules: readonly any[] | undefined): boolean {
-  if (!Array.isArray(rules) || rules.length === 0) return false
-  return rules.some((rule) => rule && (rule.effect === "deny" || rule.effect === "ask"))
-}
-
-export function isReadOnlyAgent(agent: string | undefined): boolean {
-  const normalized = (agent ?? "").trim().toLowerCase()
-  return normalized === "plan" || normalized === "explore"
 }
 
 const MAX_PROMOTED_MESSAGE_IDS = 200
@@ -336,25 +206,6 @@ interface PendingInboxEntry {
   delivery: "steer" | "queue"
 }
 
-interface ParsedElicitationChoice {
-  readonly value: string
-  readonly label: string
-}
-
-interface ParsedElicitationQuestion {
-  readonly key: string
-  readonly otherKey?: string
-  readonly multiple: boolean
-  readonly question: string
-  readonly choices: readonly ParsedElicitationChoice[]
-  readonly prompt: {
-    readonly header: string
-    readonly question: string
-    readonly options: ReadonlyArray<{ readonly label: string; readonly description: string }>
-    readonly multiple?: boolean
-  }
-}
-
 interface ActiveTurn {
   controller?: ReadableStreamDefaultController<LanguageModelV3StreamPart>
   controllerCleanup?: () => void
@@ -407,6 +258,7 @@ interface BridgeSession {
   lastError: string | null
   lastTitleSent?: string
   contextSnapshot?: SessionContextSnapshot
+  lastRelayedToolCount?: number
   activeTurn?: ActiveTurn
   pendingInboxItems?: Map<string, PendingInboxEntry>
   promotedMessageIds?: Set<string>
@@ -475,9 +327,6 @@ const STORAGE_KEY_PREFIX = "antigravity-acp:session:"
 const CHECKPOINTS_STORAGE_KEY_PREFIX = "antigravity-acp:checkpoints:"
 const TITLE_SUBTITLE_STORAGE_KEY_PREFIX = "antigravity-acp:title-subtitle:"
 const TITLE_STATE_STORAGE_KEY_PREFIX = "antigravity-acp:title-state:"
-const COOLDOWN_STORAGE_KEY = "antigravity-acp:cooldown"
-const MODEL_CATALOG_STORAGE_KEY = "antigravity-acp:model-catalog:v1"
-const MODEL_CATALOG_TTL_MS = 6 * 60 * 60 * 1000
 export const MAX_REVERT_CHECKPOINTS = 6
 
 /**
@@ -487,64 +336,11 @@ export const MAX_REVERT_CHECKPOINTS = 6
  */
 const MAX_IDLE_WARMED_SESSIONS = 2
 export const MAX_IDLE_SESSIONS = 4
+export const MAX_COLD_SESSIONS = 128
 export const DEFAULT_MAIN_IDLE_TTL_MS = 30 * 60 * 1000
 export const DEFAULT_SUBAGENT_IDLE_TTL_MS = 5 * 60 * 1000
 export const DEFAULT_WARMED_IDLE_TTL_MS = 5 * 60 * 1000
 export const DEFAULT_WARM_SPARE_TTL_MS = 2 * 60 * 1000
-export const ACP_DEFAULT_CONTEXT_LIMIT = 1_048_576
-const MIN_VALID_CONTEXT_LIMIT = 32_768
-
-export function parseContextLimit(raw: unknown): number | undefined {
-  if (typeof raw === "number" && Number.isFinite(raw) && raw >= MIN_VALID_CONTEXT_LIMIT) {
-    return Math.trunc(raw)
-  }
-  if (typeof raw === "string") {
-    const trimmed = raw.trim()
-    if (/^\d+$/.test(trimmed)) {
-      const parsed = Number(trimmed)
-      if (Number.isFinite(parsed) && parsed >= MIN_VALID_CONTEXT_LIMIT) {
-        return Math.trunc(parsed)
-      }
-    }
-  }
-  return undefined
-}
-
-function parseOptionalTimeoutOption(raw: unknown): number | undefined {
-  if (typeof raw === "number" && Number.isFinite(raw)) {
-    return raw <= 0 ? 0 : Math.trunc(raw)
-  }
-  if (typeof raw === "string") {
-    const trimmed = raw.trim()
-    if (/^\d+$/.test(trimmed)) {
-      const parsed = Number(trimmed)
-      if (Number.isFinite(parsed)) return parsed <= 0 ? 0 : Math.trunc(parsed)
-    }
-  }
-  return undefined
-}
-
-export function isRecoverableConversationLockError(message: string): boolean {
-  if (!message || API_ERROR_ABORT_PATTERN.test(message)) return false
-  if (/\b(?:aborted|cancelled|canceled|timed out)\b/i.test(message)) return false
-  return (
-    /\bconversation\b[^\n]*(?:\blocked\b|\balready in use\b|\bin use\b|\banother process\b|\bnot found\b|\bdoes not exist\b)/i.test(
-      message,
-    ) ||
-    /\bsession\b[^\n]*(?:\blocked\b|\balready in use\b|\bin use\b|\banother process\b|\bnot found\b|\bdoes not exist\b)/i.test(
-      message,
-    ) ||
-    /\bdatabase is locked\b|\bSQLITE_BUSY\b|\block file\b[^\n]*(?:\bexists\b|\bin use\b)/i.test(
-      message,
-    )
-  )
-}
-
-export type QuotaBucket = "claude-gpt" | "gemini" | "other"
-
-type CooldownBucket = QuotaBucket | "global"
-
-const COOLDOWN_BUCKETS: readonly CooldownBucket[] = ["global", "claude-gpt", "gemini", "other"]
 
 /**
  * Upper bound for waiting on a previously cancelled ACP prompt to settle
@@ -552,212 +348,6 @@ const COOLDOWN_BUCKETS: readonly CooldownBucket[] = ["global", "claude-gpt", "ge
  * proc. If it hangs, the proc is torn down so the replacement starts clean.
  */
 const SETTLING_PROMPT_TIMEOUT_MS = 2000
-
-/**
- * Maps a model ID to its upstream quota pool. Claude & GPT models share one
- * pool, Gemini & Orchestrator models share another, everything else is "other".
- */
-export function quotaBucketForModel(modelID: string): QuotaBucket {
-  const id = (modelID ?? "").toLowerCase()
-  if (id.includes("claude") || id.includes("gpt")) return "claude-gpt"
-  if (id.includes("gemini") || id.includes("orchestrator")) return "gemini"
-  return "other"
-}
-
-/**
- * Fatal/auth-level errors trip the "global" cooldown (all models blocked).
- * Everything else reaching the breaker is pool quota exhaustion.
- */
-function isGlobalBreakerError(message: string): boolean {
-  return /\(code 403\)|PERMISSION_DENIED/i.test(message)
-}
-
-let sharedCatalog: readonly AcpDiscoveredModel[] | undefined
-let sharedCatalogSource: "live" | "cache" | undefined
-let sharedCatalogUpdatedAt = 0
-let sharedDiscoveryPromise: Promise<readonly AcpDiscoveredModel[]> | undefined
-
-export function resetSharedCatalogForTests(): void {
-  sharedCatalog = undefined
-  sharedCatalogSource = undefined
-  sharedCatalogUpdatedAt = 0
-  sharedDiscoveryPromise = undefined
-}
-
-function isValidCatalog(raw: unknown): raw is readonly AcpDiscoveredModel[] {
-  if (!Array.isArray(raw) || raw.length === 0) return false
-  return raw.every(
-    (item) =>
-      item &&
-      typeof item === "object" &&
-      typeof (item as any).id === "string" &&
-      typeof (item as any).name === "string" &&
-      typeof (item as any).defaultAcpModelId === "string" &&
-      Array.isArray((item as any).variants),
-  )
-}
-
-function normalizeCatalog(models: readonly AcpDiscoveredModel[]): readonly AcpDiscoveredModel[] {
-  return models.map((m) => ({
-    ...m,
-    family: m.family || m.id,
-  }))
-}
-
-function catalogSignature(models: readonly AcpDiscoveredModel[]): string {
-  return JSON.stringify(models.map((m) => [m.id, m.name, m.family, m.defaultAcpModelId, m.variants]))
-}
-
-export function parseDefaultAcpMode(raw: unknown): AcpMode | undefined {
-  if (typeof raw !== "string") return undefined
-  const norm = raw.trim().toLowerCase()
-  if (norm === "auto") return "auto"
-  if (norm === "accept-edits" || norm === "accept_edits") return "accept-edits"
-  if (norm === "default" || norm === "ask") return "default"
-  if (norm === "plan") return "plan"
-  return undefined
-}
-
-export function parseDefaultCodeMode(rawBool: unknown, rawBridge?: unknown): boolean | undefined {
-  if (typeof rawBool === "boolean") return rawBool
-  if (typeof rawBool === "string") {
-    const norm = rawBool.trim().toLowerCase()
-    if (norm === "true" || norm === "1" || norm === "on" || norm === "yes") return true
-    if (norm === "false" || norm === "0" || norm === "off" || norm === "no") return false
-  }
-  if (typeof rawBridge === "string") {
-    const norm = rawBridge.trim().toLowerCase()
-    if (norm === "pure" || norm === "pure-acp" || norm === "pure_acp") return false
-    if (norm === "codemode" || norm === "code-mode" || norm === "code_mode") return true
-  }
-  return undefined
-}
-
-function buildUsage(
-  raw?: AcpPromptResult["usage"],
-  activeContextUsed?: number,
-): LanguageModelV3Usage {
-  const r = raw as (NonNullable<AcpPromptResult["usage"]> & Record<string, unknown>) | undefined
-  const asNum = (v: unknown): number | undefined =>
-    typeof v === "number" && Number.isFinite(v) ? v : undefined
-  const rawInput = asNum(r?.inputTokens) ?? asNum(r?.input_tokens)
-  const rawOutput = asNum(r?.outputTokens) ?? asNum(r?.output_tokens)
-  const rawTotal = asNum(r?.totalTokens) ?? asNum(r?.total_tokens)
-  const rawCacheRead = asNum(r?.cachedReadTokens) ?? asNum(r?.cached_read_tokens)
-  const rawCacheWrite = asNum(r?.cachedWriteTokens) ?? asNum(r?.cached_write_tokens)
-  const reasoning = asNum(r?.thoughtTokens) ?? asNum(r?.thought_tokens)
-  const derivedInputFromTotal =
-    rawTotal !== undefined && rawOutput !== undefined
-      ? Math.max(0, rawTotal - rawOutput)
-      : undefined
-  const cacheSum = (rawCacheRead ?? 0) + (rawCacheWrite ?? 0)
-  // Normalize providers (such as Claude/Anthropic) that report `inputTokens`
-  // as uncached tail tokens excluding `cachedReadTokens` + `cachedWriteTokens`,
-  // while leaving inclusive providers (where `inputTokens >= cacheSum` and
-  // `totalTokens === inputTokens + outputTokens`) untouched.
-  const isExclusiveUncachedInput =
-    rawInput !== undefined &&
-    cacheSum > 0 &&
-    (rawInput < cacheSum ||
-      (rawTotal !== undefined && rawTotal >= rawInput + cacheSum + (rawOutput ?? 0)))
-  const normalizedRawInput =
-    rawInput !== undefined
-      ? isExclusiveUncachedInput
-        ? rawInput + cacheSum
-        : rawInput
-      : undefined
-  const promptInput = normalizedRawInput ?? derivedInputFromTotal
-  const activeContext =
-    typeof activeContextUsed === "number" &&
-    Number.isFinite(activeContextUsed) &&
-    activeContextUsed > 0
-      ? activeContextUsed
-      : undefined
-  // ACP `session/prompt` reports cumulative input tokens across all internal
-  // agentic tool-calling steps in a turn, whereas `usage_update.used` reports
-  // the active context window occupancy. Take the smaller when both are
-  // present: on multi-step turns `activeContext` caps the cumulative sum to
-  // actual context occupancy (preventing false auto-compaction), while on
-  // single-step turns where `used` may include output (`input + output`),
-  // `promptInput` avoids double-counting output tokens.
-  const inputTotal =
-    activeContext !== undefined && promptInput !== undefined
-      ? Math.min(activeContext, promptInput)
-      : (activeContext ?? promptInput)
-  const cacheRead =
-    rawCacheRead !== undefined && inputTotal !== undefined
-      ? Math.min(rawCacheRead, inputTotal)
-      : rawCacheRead
-  const cacheWrite =
-    rawCacheWrite !== undefined && inputTotal !== undefined
-      ? Math.min(rawCacheWrite, Math.max(0, inputTotal - (cacheRead ?? 0)))
-      : rawCacheWrite
-  const outputTotal = rawOutput
-  const noCache =
-    inputTotal !== undefined
-      ? Math.max(0, inputTotal - (cacheRead ?? 0) - (cacheWrite ?? 0))
-      : undefined
-  const text =
-    outputTotal !== undefined ? Math.max(0, outputTotal - (reasoning ?? 0)) : undefined
-  return {
-    inputTokens: {
-      total: inputTotal,
-      noCache,
-      cacheRead,
-      cacheWrite,
-    },
-    outputTokens: {
-      total: outputTotal,
-      text,
-      reasoning,
-    },
-  }
-}
-
-function sanitizeMcpToolName(name: string, used: Set<string>): string {
-  let base = name.replace(/[^a-zA-Z0-9_-]/g, "_")
-  if (!base) base = "tool"
-  let candidate = base
-  let n = 2
-  while (used.has(candidate)) {
-    candidate = `${base}_${n++}`
-  }
-  used.add(candidate)
-  return candidate
-}
-
-function enrichMcpToolDescription(toolName: string, rawDescription: string): string {
-  const base = rawDescription.trim() || `OpenCode tool: ${toolName}`
-  if (toolName === "subagent") {
-    return `${base}\n\nOpenCode agents include "explore" (read-only search/review), "general", "build", and "plan". Optional \`model\` uses "<provider>/<modelID>" (run \`opencode models\` only if you need to look up an exact model ID).`
-  }
-  if (toolName === "execute") {
-    return `${base}\n\nOpenCode Code Mode JavaScript runtime: call \`await tools.<namespace>.<tool>(...)\` or \`await search({ query })\` to inspect hidden MCP and workspace tool namespaces.`
-  }
-  return base
-}
-
-function buildDescriptors(
-  tools: Record<string, { readonly description: string; readonly input: any }>,
-  includeNativeShadowed: boolean,
-): { mcpDescriptors: McpToolDescriptor[]; mcpSafeToOriginal: Map<string, string> } {
-  const used = new Set<string>()
-  const mcpSafeToOriginal = new Map<string, string>()
-  const mcpDescriptors: McpToolDescriptor[] = []
-
-  for (const [toolName, info] of Object.entries(tools)) {
-    if (toolName === ACP_PROVIDER_ID) continue
-    if (!includeNativeShadowed && NATIVE_SHADOWED_TOOLS.has(toolName)) continue
-    const safeName = sanitizeMcpToolName(toolName, used)
-    mcpSafeToOriginal.set(safeName, toolName)
-    mcpDescriptors.push({
-      name: safeName,
-      description: enrichMcpToolDescription(toolName, info.description || ""),
-      inputSchema: info.input,
-    })
-  }
-  return { mcpDescriptors, mcpSafeToOriginal }
-}
 
 /**
  * Signature of the MCP tool set that `agy acp` actually sees for a session
@@ -772,228 +362,11 @@ function acpToolsSignatureFor(s: BridgeSession): string {
   return `code:${snap.toolSignature}`
 }
 
-function extractToolContentText(update: AcpSessionUpdate): unknown {
-  if (update.rawOutput !== undefined) return update.rawOutput
-  if (Array.isArray(update.content)) {
-    const texts: string[] = []
-    for (const block of update.content as any[]) {
-      if (block?.type === "text" && typeof block.text === "string") texts.push(block.text)
-      else if (block?.content?.type === "text" && typeof block.content.text === "string") {
-        texts.push(block.content.text)
-      } else {
-        texts.push(JSON.stringify(block))
-      }
-    }
-    if (texts.length > 0) return texts.join("\n")
-  }
-  return { status: update.status ?? "completed", title: update.title }
-}
-
-function isTerminalToolStatus(status: string): boolean {
-  return status === "completed" || status === "failed" || status === "error" || status === "cancelled"
-}
-
-function buildQuestionHeader(question: string, index: number): string {
-  const cleaned = question.replace(/\s+/g, " ").trim()
-  if (!cleaned) return `Q${index + 1}`
-  return cleaned.length <= 28 ? cleaned : `${cleaned.slice(0, 27)}…`
-}
-
-function extractChoicesFromSchemaList(rawList: unknown): ParsedElicitationChoice[] {
-  if (!Array.isArray(rawList)) return []
-  const choices: ParsedElicitationChoice[] = []
-  for (const item of rawList) {
-    if (typeof item === "string") {
-      choices.push({ value: item, label: item })
-    } else if (item && typeof item === "object") {
-      const rec = item as Record<string, unknown>
-      const val = rec.const !== undefined ? String(rec.const) : undefined
-      const label = rec.title !== undefined ? String(rec.title) : val
-      if (val !== undefined && label) {
-        choices.push({ value: val, label })
-      }
-    }
-  }
-  return choices
-}
-
-function parseElicitationQuestions(
-  params: AcpElicitationCreateParams,
-): ParsedElicitationQuestion[] | null {
-  if (params.mode && params.mode !== "form") return null
-  const props = params.requestedSchema?.properties
-  if (!props || typeof props !== "object") return null
-
-  const numbered: Array<{ index: number; key: string; prop: any }> = []
-  for (const [key, prop] of Object.entries(props)) {
-    const m = /^q(\d+)$/.exec(key)
-    if (!m || !prop || typeof prop !== "object") continue
-    numbered.push({ index: Number(m[1]), key, prop })
-  }
-  if (numbered.length === 0) return null
-  numbered.sort((a, b) => a.index - b.index)
-
-  const parsed: ParsedElicitationQuestion[] = []
-  for (let i = 0; i < numbered.length; i++) {
-    const { key, prop } = numbered[i]
-    const question = String(prop.title ?? prop.description ?? "").trim()
-    const multiple = prop.type === "array"
-    const rawChoices = multiple
-      ? (prop.items?.anyOf ?? prop.items?.oneOf ?? prop.items?.enum)
-      : (prop.oneOf ?? prop.anyOf ?? prop.enum)
-    const choices = extractChoicesFromSchemaList(rawChoices)
-    if (!question || choices.length === 0) return null
-
-    const otherKey = `${key}_other` in props ? `${key}_other` : undefined
-    parsed.push({
-      key,
-      otherKey,
-      multiple,
-      question,
-      choices,
-      prompt: {
-        header: buildQuestionHeader(question, i),
-        question,
-        options: choices.map((c) => ({ label: c.label, description: "" })),
-        ...(multiple ? { multiple: true } : {}),
-      },
-    })
-  }
-  return parsed
-}
-
-function splitMultiSelectAnswerText(
-  raw: string,
-  choices: readonly ParsedElicitationChoice[],
-): string[] {
-  const byLongest = [...choices].sort((a, b) => b.label.length - a.label.length)
-  const out: string[] = []
-  let rest = raw
-  while (rest.length > 0) {
-    let matched: string | undefined
-    for (const c of byLongest) {
-      if (rest === c.label || rest.startsWith(`${c.label}, `)) {
-        matched = c.label
-        break
-      }
-    }
-    if (matched !== undefined) {
-      out.push(matched)
-      rest = rest.length === matched.length ? "" : rest.slice(matched.length + 2)
-      continue
-    }
-    let splitAt = -1
-    let searchFrom = 0
-    while (searchFrom < rest.length) {
-      const idx = rest.indexOf(", ", searchFrom)
-      if (idx === -1) break
-      const after = rest.slice(idx + 2)
-      if (byLongest.some((c) => after === c.label || after.startsWith(`${c.label}, `))) {
-        splitAt = idx
-        break
-      }
-      searchFrom = idx + 2
-    }
-    if (splitAt === -1) {
-      out.push(rest)
-      break
-    }
-    out.push(rest.slice(0, splitAt))
-    rest = rest.slice(splitAt + 2)
-  }
-  return out
-}
-
-function parseQuestionToolResultText(
-  text: string,
-  questions: readonly ParsedElicitationQuestion[],
-): string[][] {
-  const prefix = "User has answered your questions: "
-  const suffix = ". You can now continue with the user's answers in mind."
-  let body = text.trim()
-  if (body.startsWith(prefix)) body = body.slice(prefix.length)
-  if (body.endsWith(suffix)) body = body.slice(0, -suffix.length)
-
-  const results: string[][] = questions.map(() => [])
-  let cursor = 0
-  for (let i = 0; i < questions.length; i++) {
-    const q = questions[i]
-    const openMarker = i === 0 ? `"${q.question}"="` : `", "${q.question}"="`
-    const startIdx = body.indexOf(openMarker, cursor)
-    if (startIdx === -1) return results
-    const valueStart = startIdx + openMarker.length
-
-    let valueEnd: number
-    if (i < questions.length - 1) {
-      const nextMarker = `", "${questions[i + 1].question}"="`
-      valueEnd = body.indexOf(nextMarker, valueStart)
-      if (valueEnd === -1) return results
-      cursor = valueEnd
-    } else {
-      valueEnd = body.endsWith('"') ? body.length - 1 : body.length
-      cursor = body.length
-    }
-
-    const raw = body.slice(valueStart, valueEnd)
-    if (!raw || raw === "Unanswered") {
-      results[i] = []
-    } else if (!q.multiple) {
-      results[i] = [raw]
-    } else {
-      results[i] = splitMultiSelectAnswerText(raw, q.choices)
-    }
-  }
-  return results
-}
-
-function buildElicitationAnswerContent(
-  questions: readonly ParsedElicitationQuestion[],
-  answers: readonly (readonly string[])[],
-): Record<string, unknown> {
-  const content: Record<string, unknown> = {}
-  for (let i = 0; i < questions.length; i++) {
-    const q = questions[i]
-    const rawSelected = answers[i] ?? []
-    const matchedValues: string[] = []
-    const others: string[] = []
-
-    for (const entry of rawSelected) {
-      const trimmed = entry.trim()
-      if (!trimmed || trimmed === "Unanswered") continue
-      const exact =
-        q.choices.find((c) => c.label === entry) ??
-        q.choices.find((c) => c.label.trim() === trimmed)
-      if (exact) {
-        if (!matchedValues.includes(exact.value)) matchedValues.push(exact.value)
-      } else {
-        others.push(trimmed)
-      }
-    }
-
-    if (q.multiple) {
-      if (matchedValues.length > 0) content[q.key] = matchedValues
-      if (others.length > 0 && q.otherKey) content[q.otherKey] = others.join(", ")
-    } else {
-      if (matchedValues.length > 0) content[q.key] = matchedValues[0]
-      if (others.length > 0 && q.otherKey) content[q.otherKey] = others.join(", ")
-    }
-  }
-  return content
-}
-
 export class SessionBridgeManager {
   readonly mcpRelay: McpRelayServer
+  private readonly healthStore: CatalogAndHealthStore
   private sessions = new Map<string, BridgeSession>()
-  private catalog: readonly AcpDiscoveredModel[] = FALLBACK_MODELS
-  private catalogSource: "live" | "cache" | "fallback" = "fallback"
   private onStateChanged?: (sessionID: string) => void
-  private onCatalogChanged?: () => void
-  private discoverModelsFn: (cwd: string, signal?: AbortSignal) => Promise<readonly AcpDiscoveredModel[]>
-  private discoveryAbort?: AbortController
-  private queryUsageFn: () => Promise<AcpQuotaUsage>
-  private queryVersionFn: () => Promise<AgyVersionProbe>
-  private cachedUsage?: AcpQuotaUsage
-  private inFlightUsage?: Promise<AcpQuotaUsage>
   private createProcFn: (options: AcpProcessOptions) => AcpProcess
   private readonly titleTranslator: DynamicTitleTranslator
   private readonly cleanConversationsFn: (ids: readonly string[]) => Promise<void> | void
@@ -1003,13 +376,11 @@ export class SessionBridgeManager {
   private readonly defaultCodeMode: boolean
   private readonly defaultContextLimit: number
   private readonly promptInactivityTimeoutMs: number
-  private readonly learnedModelContextLimits = new Map<string, number>()
-  private cooldownsByBucket = new Map<CooldownBucket, { until: number; reason: string }>()
-  private cooldownLoadPromise?: Promise<void> | null
   private disposed = false
   private activeProcs = new Set<AcpProcess>()
   private intentionallyDisposed = new WeakSet<AcpProcess>()
   private readonly maxIdleSessions: number
+  private readonly maxColdSessions: number
   private readonly mainIdleTtlMs: number
   private readonly subagentIdleTtlMs: number
   private readonly warmedIdleTtlMs: number
@@ -1049,6 +420,7 @@ export class SessionBridgeManager {
       readonly defaultMode?: AcpMode
       readonly defaultCodeMode?: boolean
       readonly maxIdleSessions?: number
+      readonly maxColdSessions?: number
       readonly mainIdleTtlMs?: number
       readonly subagentIdleTtlMs?: number
       readonly warmedIdleTtlMs?: number
@@ -1058,11 +430,6 @@ export class SessionBridgeManager {
     },
   ) {
     this.onStateChanged = onStateChanged
-    this.onCatalogChanged = options?.onCatalogChanged
-    this.discoverModelsFn =
-      options?.discoverModels ?? ((cwd, signal) => discoverAcpModels(cwd, { signal }))
-    this.queryUsageFn = options?.queryUsage ?? (() => queryAgyQuotaUsage())
-    this.queryVersionFn = options?.queryVersion ?? (() => queryAgyVersion())
     this.createProcFn = options?.createProc ?? ((opts) => new AcpProcess(opts))
     this.titleTranslator = options?.titleTranslator ?? new DynamicTitleTranslator(ctx, options?.titleOptions)
     const pluginOpts = (ctx as any)?.options
@@ -1110,6 +477,7 @@ export class SessionBridgeManager {
             } catch {}
           })
     this.maxIdleSessions = options?.maxIdleSessions ?? MAX_IDLE_SESSIONS
+    this.maxColdSessions = options?.maxColdSessions ?? MAX_COLD_SESSIONS
     this.mainIdleTtlMs = options?.mainIdleTtlMs ?? DEFAULT_MAIN_IDLE_TTL_MS
     this.subagentIdleTtlMs = options?.subagentIdleTtlMs ?? DEFAULT_SUBAGENT_IDLE_TTL_MS
     this.warmedIdleTtlMs = options?.warmedIdleTtlMs ?? DEFAULT_WARMED_IDLE_TTL_MS
@@ -1123,10 +491,17 @@ export class SessionBridgeManager {
       options?.promptInactivityTimeoutMs ??
         parseOptionalTimeoutOption(pluginOpts?.promptInactivityTimeoutMs),
     )
-    if (sharedCatalog && sharedCatalog.length > 0) {
-      this.catalog = sharedCatalog
-      this.catalogSource = sharedCatalogSource ?? "cache"
-    }
+    this.healthStore = new CatalogAndHealthStore({
+      ctx,
+      defaultCwd,
+      platform: this.platform,
+      defaultContextLimit: this.defaultContextLimit,
+      discoverModels:
+        options?.discoverModels ?? ((cwd, signal) => discoverAcpModels(cwd, { signal })),
+      queryUsage: options?.queryUsage ?? (() => queryAgyQuotaUsage()),
+      queryVersion: options?.queryVersion ?? (() => queryAgyVersion()),
+      onCatalogChanged: options?.onCatalogChanged,
+    })
     this.mcpRelay = new McpRelayServer({
       getTools: (sessionID) => {
         const s = this.sessions.get(sessionID)
@@ -1155,53 +530,11 @@ export class SessionBridgeManager {
       },
       getInstructions: (sessionID): string => {
         const s = this.sessions.get(sessionID)
-        const tools = s?.contextSnapshot?.tools ?? {}
-        const resources = s?.contextSnapshot?.resources ?? []
-        const hasOpenChamberTool = Object.keys(tools).some(
-          (name) => name === "openchamber" || name.startsWith("openchamber_"),
-        )
-        const hasOpenChamberResource = resources.some(
-          (r) =>
-            r.uri.startsWith("oc://session/openchamber/") ||
-            (r.uri === "oc://session/codemode" && /\bopenchamber\b/.test(r.text)),
-        )
-        const isOpenChamberHost = hasOpenChamberTool || hasOpenChamberResource
-        const hasOpenChamberSecret =
-          this.platform !== "win32" && Object.hasOwn(tools, "openchamber_secret")
-
-        const parts: string[] = [
-          isOpenChamberHost
-            ? "OpenCode Code Mode, OpenChamber & workspace tool relay."
-            : "OpenCode Code Mode & workspace tool relay.",
-        ]
-
-        if (isOpenChamberHost) {
-          parts.push(
-            "Use `execute` for OpenCode Code Mode JS (`await tools.<namespace>.<tool>(...)` and `await search({ query })`), including `tools.openchamber({ action: \"wait.start\", source: \"timer\", args: { minutes } })` for non-blocking session waits (prefer this over blocking native `schedule` in OpenChamber sessions so the session stays idle for user chat).",
-            "Use `openchamber_render` or inline `openui-lang` fenced blocks for rich OpenChamber UI output, and `subagent` for OpenCode subagents (`explore`/`explorer`, `general`, `build`, `fixer`, `oracle`, `plan`).",
-          )
-        } else {
-          parts.push(
-            "Use `execute` for OpenCode Code Mode JS (`await tools.<namespace>.<tool>(...)` and `await search({ query })`), and `subagent` for OpenCode subagents (`explore`, `general`, `build`, `plan`) when available.",
-          )
-        }
-
-        if (hasOpenChamberSecret) {
-          parts.push(
-            `For passwords (including Linux \`sudo\`), API keys, tokens, or secret files, NEVER ask in chat or ask the user to run \`sudo\` manually: call \`openchamber_secret\` via \`call_mcp_tool(ServerName="oc", ToolName="openchamber_secret", ...)\` (check \`action: "secret.list"\` first to reuse saved env names, then \`action: "secret.run"\` with \`parameters: { program, args, reason, inputs }\` using env \`"${SUDO_SECRET_ENV}"\` for Linux \`sudo\`, or \`action: "secret.request"\` for a private temp file). Direct native \`sudo\` commands are also automatically redirected to the OpenChamber secret card.`,
-          )
-        }
-        if (resources.length > 0) {
-          const listing = resources.map((r) => `${r.uri} (${r.name})`).join("; ")
-          parts.push(
-            `Dynamic ${isOpenChamberHost ? "OpenChamber/OpenCode" : "OpenCode"} session context is available via MCP Resources (\`list_resources(ServerName="oc")\` / \`read_resource(ServerName="oc", Uri=...)\`): ${listing}.`,
-          )
-        } else {
-          parts.push(
-            `Use \`list_resources(ServerName="oc")\` and \`read_resource(ServerName="oc", Uri=...)\` to inspect dynamic ${isOpenChamberHost ? "OpenChamber/OpenCode" : "OpenCode"} session context when available.`,
-          )
-        }
-        return parts.join(" ")
+        return buildHostMcpInstructions({
+          tools: s?.contextSnapshot?.tools ?? {},
+          resources: s?.contextSnapshot?.resources ?? [],
+          platform: this.platform,
+        })
       },
     })
   }
@@ -1218,224 +551,29 @@ export class SessionBridgeManager {
   }
 
   getModels(): readonly AcpDiscoveredModel[] {
-    return this.catalog
+    return this.healthStore.getModels()
   }
 
   async getUsage(options?: { readonly force?: boolean }): Promise<AcpQuotaUsage> {
-    if (
-      !options?.force &&
-      this.cachedUsage &&
-      this.cachedUsage.ok &&
-      Date.now() - this.cachedUsage.fetchedAt < 15_000
-    ) {
-      return this.cachedUsage
-    }
-    if (!this.inFlightUsage) {
-      this.inFlightUsage = (async () => {
-        const res = await this.queryUsageFn()
-        if (res.ok) {
-          this.cachedUsage = res
-        }
-        return res
-      })().finally(() => {
-        this.inFlightUsage = undefined
-      })
-    }
-    return this.inFlightUsage
+    return this.healthStore.getUsage(options)
   }
 
   async loadCachedModels(): Promise<{ readonly stale: boolean; readonly changed: boolean }> {
-    if (sharedCatalog && sharedCatalog.length > 0) {
-      const prevSig = catalogSignature(this.catalog)
-      this.catalog = sharedCatalog
-      this.catalogSource = sharedCatalogSource ?? "cache"
-      return {
-        stale: Date.now() - sharedCatalogUpdatedAt > MODEL_CATALOG_TTL_MS,
-        changed: prevSig !== catalogSignature(sharedCatalog),
-      }
-    }
-
-    try {
-      const raw = (await Effect.runPromise(
-        this.ctx.storage.get(MODEL_CATALOG_STORAGE_KEY),
-      )) as { readonly updatedAt?: unknown; readonly models?: unknown } | undefined
-      if (raw && typeof raw === "object" && isValidCatalog(raw.models)) {
-        const normalized = normalizeCatalog(raw.models)
-        const updatedAt = typeof raw.updatedAt === "number" ? raw.updatedAt : 0
-        const prevSig = catalogSignature(this.catalog)
-        sharedCatalog = normalized
-        sharedCatalogSource = "cache"
-        sharedCatalogUpdatedAt = updatedAt
-        this.catalog = normalized
-        this.catalogSource = "cache"
-        return {
-          stale: Date.now() - updatedAt > MODEL_CATALOG_TTL_MS,
-          changed: prevSig !== catalogSignature(normalized),
-        }
-      }
-    } catch {}
-
-    return { stale: true, changed: false }
-  }
-
-  private async persistCatalog(
-    models: readonly AcpDiscoveredModel[],
-    updatedAt: number,
-  ): Promise<void> {
-    try {
-      await Effect.runPromise(
-        this.ctx.storage.set(MODEL_CATALOG_STORAGE_KEY, {
-          version: 1,
-          updatedAt,
-          models: models as unknown as any,
-        }),
-      )
-    } catch {}
+    return this.healthStore.loadCachedModels()
   }
 
   async refreshModels(options?: {
     readonly force?: boolean
   }): Promise<{ readonly models: readonly AcpDiscoveredModel[]; readonly changed: boolean }> {
-    if (
-      !options?.force &&
-      sharedCatalog &&
-      sharedCatalog.length > 0 &&
-      Date.now() - sharedCatalogUpdatedAt <= MODEL_CATALOG_TTL_MS
-    ) {
-      const changed = catalogSignature(this.catalog) !== catalogSignature(sharedCatalog)
-      this.catalog = sharedCatalog
-      this.catalogSource = sharedCatalogSource ?? "live"
-      return { models: this.catalog, changed }
-    }
-
-    if (!sharedDiscoveryPromise) {
-      const ac = new AbortController()
-      this.discoveryAbort = ac
-      sharedDiscoveryPromise = (async () => {
-        const discovered = await this.discoverModelsFn(this.defaultCwd, ac.signal)
-        const normalized = normalizeCatalog(discovered)
-        if (normalized.length > 0) {
-          const updatedAt = Date.now()
-          sharedCatalog = normalized
-          sharedCatalogSource = "live"
-          sharedCatalogUpdatedAt = updatedAt
-          await this.persistCatalog(normalized, updatedAt)
-        }
-        return normalized
-      })().finally(() => {
-        if (this.discoveryAbort === ac) this.discoveryAbort = undefined
-        sharedDiscoveryPromise = undefined
-      })
-    }
-
-    const normalized = await sharedDiscoveryPromise
-    if (normalized.length === 0) {
-      return { models: this.catalog, changed: false }
-    }
-
-    const prevSig = catalogSignature(this.catalog)
-    this.catalog = normalized
-    this.catalogSource = "live"
-    const changed = prevSig !== catalogSignature(normalized)
-    return { models: normalized, changed }
+    return this.healthStore.refreshModels(options)
   }
 
   async refreshModelsInBackground(): Promise<boolean> {
-    try {
-      const { changed } = await this.refreshModels({ force: false })
-      if (!this.disposed && changed) {
-        this.onCatalogChanged?.()
-      }
-      return changed
-    } catch {
-      return false
-    }
+    return this.healthStore.refreshModelsInBackground(() => this.disposed)
   }
 
   hasSession(sessionID: string): boolean {
     return this.sessions.has(sessionID)
-  }
-
-  /**
-   * Loads persisted per-bucket cooldowns once and shares the in-flight read:
-   * concurrent callers await the same promise, so nobody proceeds on a
-   * half-hydrated map and the storage read happens exactly once.
-   */
-  private loadPersistedCooldown(): Promise<void> {
-    if (!this.cooldownLoadPromise) {
-      this.cooldownLoadPromise = (async () => {
-        const read = async (key: string): Promise<unknown> => {
-          try {
-            return await Effect.runPromise(this.ctx.storage.get(key))
-          } catch {
-            return undefined
-          }
-        }
-        const applyRecord = (bucket: CooldownBucket, val: unknown) => {
-          if (val && typeof val === "object") {
-            const { until, reason } = val as { readonly until?: unknown; readonly reason?: unknown }
-            if (typeof until === "number" && until > Date.now()) {
-              const cur = this.cooldownsByBucket.get(bucket)
-              if (!cur || until > cur.until) {
-                this.cooldownsByBucket.set(bucket, {
-                  until,
-                  reason: typeof reason === "string" ? reason : "upstream error",
-                })
-              }
-            }
-          }
-        }
-        // Legacy single-key shape (pre-bucket) migrates into the global bucket.
-        applyRecord("global", await read(COOLDOWN_STORAGE_KEY))
-        for (const bucket of COOLDOWN_BUCKETS) {
-          applyRecord(bucket, await read(`${COOLDOWN_STORAGE_KEY}:${bucket}`))
-        }
-      })()
-    }
-    return this.cooldownLoadPromise
-  }
-
-  private persistCooldownForBucket(bucket: CooldownBucket, until: number, reason: string): void {
-    try {
-      Effect.runFork(
-        this.ctx.storage
-          .set(`${COOLDOWN_STORAGE_KEY}:${bucket}`, { until, reason })
-          .pipe(Effect.catch(() => Effect.void)),
-      )
-    } catch {}
-  }
-
-  private tripCircuitBreaker(
-    reason: string,
-    bucket: CooldownBucket = "global",
-  ): { until: number; reason: string } {
-    const until = Date.now() + 60_000
-    const trimmed = reason.trim().slice(0, 180)
-    this.cooldownsByBucket.set(bucket, { until, reason: trimmed })
-    this.persistCooldownForBucket(bucket, until, trimmed)
-    return { until, reason: trimmed }
-  }
-
-  /** Effective cooldown for a model: the global breaker wins, else its quota pool. */
-  private cooldownForModel(modelID: string): { until: number; reason: string } | undefined {
-    const now = Date.now()
-    const g = this.cooldownsByBucket.get("global")
-    if (g && g.until > now) return g
-    const b = this.cooldownsByBucket.get(quotaBucketForModel(modelID))
-    if (b && b.until > now) return b
-    return undefined
-  }
-
-  private activeCooldownForSession(s: BridgeSession | undefined): { until: number; reason: string } | undefined {
-    const now = Date.now()
-    const g = this.cooldownsByBucket.get("global")
-    if (g && g.until > now) return g
-    const bucket = s?.lastModelId ? quotaBucketForModel(s.lastModelId) : undefined
-    if (bucket) {
-      const b = this.cooldownsByBucket.get(bucket)
-      if (b && b.until > now) return b
-    }
-    return undefined
   }
 
   private getOrCreateSession(sessionID: string): BridgeSession {
@@ -1450,8 +588,47 @@ export class SessionBridgeManager {
         startGeneration: 0,
       }
       this.sessions.set(sessionID, s)
+      this.pruneColdSessions(sessionID)
     }
     return s
+  }
+
+  private isPrunableColdSession(s: BridgeSession, preserveSessionID?: string): boolean {
+    if (s.sessionID === preserveSessionID) return false
+    return Boolean(
+      !s.proc &&
+        !s.activeTurn &&
+        !s.startLock &&
+        !s.resetLock &&
+        !s.settlingPrompt &&
+        !(s.foregroundCount && s.foregroundCount > 0) &&
+        !s.userPinnedMode &&
+        s.codeModeEnabled === this.defaultCodeMode &&
+        !s.revertStaged &&
+        !s.pendingRevertSync &&
+        !s.pendingCompactionReset &&
+        !s.pendingFreshHandoff &&
+        !s.forkParentSessionID,
+    )
+  }
+
+  private pruneColdSessions(preserveSessionID?: string): void {
+    if (this.maxColdSessions <= 0 || this.sessions.size <= this.maxColdSessions) return
+    let coldCount = 0
+    const candidates: string[] = []
+    for (const [id, s] of this.sessions) {
+      if (!s.proc && !s.activeTurn && !s.startLock) {
+        coldCount++
+        if (this.isPrunableColdSession(s, preserveSessionID)) {
+          candidates.push(id)
+        }
+      }
+    }
+    while (coldCount > this.maxColdSessions && candidates.length > 0) {
+      const victim = candidates.shift()!
+      this.sessions.delete(victim)
+      coldCount--
+    }
   }
 
   updateContextSnapshot(
@@ -1528,6 +705,7 @@ export class SessionBridgeManager {
       resources,
       resourcesByUri,
     }
+    s.lastRelayedToolCount = mcpDescriptors.length
   }
 
   private resolveEffectiveMode(s: BridgeSession, explicitAgent?: string): AcpMode {
@@ -1906,30 +1084,20 @@ export class SessionBridgeManager {
   }
 
   isCircuitOpen(): boolean {
-    const now = Date.now()
-    for (const rec of this.cooldownsByBucket.values()) {
-      if (rec.until > now) return true
-    }
-    return false
+    return this.healthStore.isCircuitOpen()
   }
 
-  /**
-   * Pre-warm `agy acp` in the background so the first real turn doesn't pay
-   * a cold spawn. With a real session ID the session's own `ensureAcpSession`
-   * runs (deduplicated via `s.startLock`); with an empty ID (unsaved new tab)
-   * a spare initialized + authenticated proc is parked for the first real
-   * `ses_...` session to claim. Never throws — the foreground turn surfaces
-   * and retries any failure itself.
-   *
-   * Note: a warm may create the ACP session before `contextSnapshot` exists,
-   * so `agy acp` caches an empty `tools/list`. The first real turn detects
-   * the signature mismatch in `ensureAcpSession` and refreshes the session
-   * on the same proc (no extra spawn) with the correct tools.
-   */
+  tripCircuitBreaker(
+    reason: string,
+    bucket: CooldownBucket = "global",
+  ): { until: number; reason: string } {
+    return this.healthStore.tripCircuitBreaker(reason, bucket)
+  }
+
   async warmSession(sessionID?: string): Promise<SessionPublicState> {
     if (this.disposed) return this.getState(sessionID ?? "")
     try {
-      await this.loadPersistedCooldown()
+      await this.healthStore.loadPersistedCooldown()
     } catch {}
     if (this.isCircuitOpen()) return this.getState(sessionID ?? "")
     if (sessionID && sessionID.length > 0) {
@@ -2116,6 +1284,13 @@ export class SessionBridgeManager {
       s.lastModelId = undefined
       s.lastModeApplied = undefined
       s.acpToolsSignature = undefined
+      // Reclaim per-session tool-schema & dynamic-resource heap buffers while
+      // idle (`updateContextSnapshot` re-hydrates fresh before the next turn).
+      if (s.contextSnapshot) {
+        s.lastRelayedToolCount = s.contextSnapshot.mcpDescriptors.length
+        s.contextSnapshot = undefined
+      }
+      s.promotedMessageIds?.clear()
       if (opts?.allowWedgedSettling) {
         s.settlingPrompt = undefined
       }
@@ -2126,6 +1301,7 @@ export class SessionBridgeManager {
         await proc.dispose()
       } catch {}
     }
+    this.pruneColdSessions()
     return true
   }
 
@@ -2209,30 +1385,11 @@ export class SessionBridgeManager {
   }
 
   getModelContextLimit(modelID: string): number {
-    const baseId = this.resolveBaseModelId(modelID)
-    return this.learnedModelContextLimits.get(baseId) ?? this.defaultContextLimit
+    return this.healthStore.getModelContextLimit(modelID)
   }
 
   noteModelContextSize(modelID: string | undefined, size: number): void {
-    if (!modelID || !Number.isFinite(size) || size < MIN_VALID_CONTEXT_LIMIT) return
-    const normalized = Math.trunc(size)
-    const baseId = this.resolveBaseModelId(modelID)
-    const prev = this.learnedModelContextLimits.get(baseId)
-    if (prev === normalized) return
-    this.learnedModelContextLimits.set(baseId, normalized)
-    if (!this.disposed) {
-      this.onCatalogChanged?.()
-    }
-  }
-
-  private resolveBaseModelId(modelID: string): string {
-    const found = this.catalog.find(
-      (m) =>
-        m.id === modelID ||
-        m.defaultAcpModelId === modelID ||
-        m.variants.some((v) => v.acpModelId === modelID),
-    )
-    return found?.id ?? modelID
+    this.healthStore.noteModelContextSize(modelID, size, this.disposed)
   }
 
   private async promptWithLockRecovery(
@@ -2320,7 +1477,7 @@ export class SessionBridgeManager {
       await proc.setMode(freshSid, wireMode).catch(() => {})
       s.lastModeApplied = wireMode
 
-      const target = resolveAcpModelTarget(this.catalog, ctx.modelID, ctx.variant)
+      const target = resolveAcpModelTarget(this.healthStore.getModels(), ctx.modelID, ctx.variant)
       try {
         await proc.setModel(freshSid, target.acpModelId)
         s.lastModelId = target.acpModelId
@@ -2347,6 +1504,11 @@ export class SessionBridgeManager {
 
   getState(sessionID: string): SessionPublicState {
     const s = this.sessions.get(sessionID)
+    const relayedToolCount = s
+      ? s.codeModeEnabled
+        ? (s.contextSnapshot?.mcpDescriptors.length ?? s.lastRelayedToolCount ?? 0)
+        : 0
+      : 0
     return {
       sessionID,
       mode: s?.mode ?? this.defaultMode,
@@ -2355,10 +1517,10 @@ export class SessionBridgeManager {
       acpSessionId: s?.acpSessionId ?? null,
       connected: Boolean(s?.proc && !s.proc.isClosed && s.acpSessionId),
       busy: Boolean(s?.activeTurn),
-      modelCount: this.catalog.length,
-      relayedToolCount: s?.contextSnapshot?.mcpDescriptors.length ?? 0,
+      modelCount: this.healthStore.getModels().length,
+      relayedToolCount,
       lastError: s?.lastError ?? null,
-      cooldownUntil: this.activeCooldownForSession(s)?.until ?? null,
+      cooldownUntil: this.healthStore.activeCooldownForLastModel(s?.lastModelId)?.until ?? null,
     }
   }
 
@@ -2366,241 +1528,23 @@ export class SessionBridgeManager {
     readonly sessionID?: string
     readonly forceUsage?: boolean
   }): Promise<AcpDiagnosticsReport> {
-    const checkedAt = Date.now()
-    try {
-      await this.loadPersistedCooldown()
-    } catch {}
-
-    const checks: AcpDiagnosticCheck[] = []
-    const ver = await this.queryVersionFn()
-    if (ver.ok) {
-      checks.push({
-        id: "agy-binary",
-        label: "Antigravity CLI",
-        status: "pass",
-        detail: `v${ver.version} (${ver.binaryPath})`,
-        hint: null,
-      })
-    } else {
-      checks.push({
-        id: "agy-binary",
-        label: "Antigravity CLI",
-        status: "fail",
-        detail: ver.error ?? `Unable to execute "${ver.binaryPath}"`,
-        hint: "Install Antigravity CLI (agy) or set AGY_BIN to its full executable path.",
-      })
-    }
-
-    const authMethod = resolveAcpAuthMethod()
-    let authOk = false
-    let authDetail = ""
-    let usageRes: AcpQuotaUsage | undefined
-
-    if (!ver.ok) {
-      authDetail = `${authMethod} (skipped while Antigravity CLI is unavailable)`
-      checks.push({
-        id: "acp-auth",
-        label: "Authentication",
-        status: "warn",
-        detail: authDetail,
-        hint: null,
-      })
-    } else if (authMethod === "gemini-api-key") {
-      authOk = Boolean(process.env.GEMINI_API_KEY?.trim())
-      authDetail = authOk
-        ? "gemini-api-key (GEMINI_API_KEY present in server environment)"
-        : "gemini-api-key selected, but GEMINI_API_KEY is missing"
-      checks.push({
-        id: "acp-auth",
-        label: "Authentication",
-        status: authOk ? "pass" : "fail",
-        detail: authDetail,
-        hint: authOk
-          ? null
-          : "Export GEMINI_API_KEY on the OpenCode server host or set ANTIGRAVITY_ACP_AUTH_METHOD=oauth-personal.",
-      })
-    } else {
-      usageRes = await this.getUsage({ force: Boolean(options?.forceUsage) })
-      if (usageRes.ok) {
-        authOk = true
-        authDetail = `${authMethod} (verified via live quota handshake)`
-        checks.push({
-          id: "acp-auth",
-          label: "Authentication",
-          status: "pass",
-          detail: authDetail,
-          hint: null,
-        })
-      } else {
-        const rawErr = (usageRes.error ?? "quota probe failed").slice(0, 180)
-        const clearlyLoggedOut =
-          /not logged in|sign in|log in|login|unauthenticated|no active account|credentials/i.test(
-            rawErr,
-          )
-        authOk = false
-        authDetail = `${authMethod} (${rawErr})`
-        checks.push({
-          id: "acp-auth",
-          label: "Authentication",
-          status: clearlyLoggedOut ? "fail" : "warn",
-          detail: authDetail,
-          hint: clearlyLoggedOut
-            ? 'Run "agy login" in a terminal on the OpenCode server host (or configure GEMINI_API_KEY).'
-            : 'Run "agy usage" on the OpenCode server host to verify account connectivity.',
-        })
-      }
-    }
-
-    if (usageRes?.ok && usageRes.groups.length > 0) {
-      let lowestPct = 100
-      const summaries: string[] = []
-      for (const g of usageRes.groups) {
-        const shortGroup = /gemini/i.test(g.name)
-          ? "Gemini"
-          : /claude/i.test(g.name)
-            ? "Claude/GPT"
-            : g.name
-        const winParts: string[] = []
-        for (const b of g.buckets) {
-          if (b.remainingPercent < lowestPct) lowestPct = b.remainingPercent
-          const w =
-            b.window.toLowerCase() === "5h" || /five[- ]?hour|5[- ]?hour/i.test(b.name)
-              ? "5h"
-              : b.window.toLowerCase() === "weekly" || /week/i.test(b.name)
-                ? "Weekly"
-                : b.window
-          winParts.push(`${w} ${b.remainingPercent}%`)
-        }
-        if (winParts.length > 0) summaries.push(`${shortGroup}: ${winParts.join(", ")}`)
-      }
-      checks.push({
-        id: "quota-pools",
-        label: "Subscription Quota",
-        status: lowestPct <= 15 ? "warn" : "pass",
-        detail: summaries.join(" · ") || "Quota active",
-        hint:
-          lowestPct === 0
-            ? "An exhausted quota pool is at 0%; switch to a model in another pool until its window resets."
-            : lowestPct <= 15
-              ? "One or more quota windows are at or below 15% remaining."
-              : null,
-      })
-    }
-
-    const variantCount = this.catalog.reduce(
-      (acc, m) => acc + (m.variants.length > 0 ? m.variants.length : 1),
-      0,
-    )
-    const fallbackWhileOffline = this.catalogSource === "fallback" && !ver.ok
-    checks.push({
-      id: "model-catalog",
-      label: "Model Catalog",
-      status: fallbackWhileOffline ? "warn" : "pass",
-      detail: `${this.catalog.length} families (${variantCount} targets, source: ${this.catalogSource}, ${this.defaultContextLimit.toLocaleString("en-US")} token cap)`,
-      hint: fallbackWhileOffline
-        ? "Run /agy-reload after fixing Antigravity CLI to discover live models."
-        : null,
-    })
-
-    const relayStatus = this.mcpRelay.getStatus()
     const sess = options?.sessionID ? this.sessions.get(options.sessionID) : undefined
-    const effectiveCodeMode = sess ? sess.codeModeEnabled : this.defaultCodeMode
-    const relayDetail = !effectiveCodeMode
-      ? "Pure ACP mode active (0 relayed host tools)"
-      : relayStatus.running
-        ? `+ Code Mode active (127.0.0.1:${relayStatus.port}${sess ? `, ${sess.contextSnapshot?.mcpDescriptors.length ?? 0} relayed tools` : ""})`
-        : "+ Code Mode configured (loopback MCP relay starts lazily on first turn)"
-    checks.push({
-      id: "mcp-relay",
-      label: "Tool Bridge",
-      status: "pass",
-      detail: relayDetail,
-      hint: null,
+    return this.healthStore.buildDiagnostics({
+      sessionState: sess
+        ? {
+            codeModeEnabled: sess.codeModeEnabled,
+            relayedToolCount: sess.codeModeEnabled
+              ? (sess.contextSnapshot?.mcpDescriptors.length ?? sess.lastRelayedToolCount ?? 0)
+              : 0,
+          }
+        : undefined,
+      relayStatus: this.mcpRelay.getStatus(),
+      defaultCodeMode: this.defaultCodeMode,
+      activeProcesses: this.activeProcs.size,
+      idleSessions: this.idleSessions.length,
+      warmSpareReady: Boolean(this.warmSpare && !this.warmSpare.proc.isClosed),
+      forceUsage: options?.forceUsage,
     })
-
-    const now = Date.now()
-    const activeCooldowns: Array<{ bucket: string; remainingSeconds: number; reason: string }> = []
-    for (const [bucket, rec] of this.cooldownsByBucket.entries()) {
-      if (rec.until > now) {
-        activeCooldowns.push({
-          bucket,
-          remainingSeconds: Math.ceil((rec.until - now) / 1000),
-          reason: rec.reason,
-        })
-      }
-    }
-    const warmSpareReady = Boolean(this.warmSpare && !this.warmSpare.proc.isClosed)
-    const globalCooldown = activeCooldowns.find((c) => c.bucket === "global")
-    if (globalCooldown) {
-      checks.push({
-        id: "process-pool",
-        label: "Worker Pool & Cooldowns",
-        status: "fail",
-        detail: `Global circuit breaker active (${globalCooldown.remainingSeconds}s remaining)`,
-        hint: "Wait for cooldown expiry or verify account permissions via agy usage.",
-      })
-    } else if (activeCooldowns.length > 0) {
-      checks.push({
-        id: "process-pool",
-        label: "Worker Pool & Cooldowns",
-        status: "warn",
-        detail: `Pool cooldown active: ${activeCooldowns.map((c) => `${c.bucket} (${c.remainingSeconds}s)`).join(", ")} · ${this.activeProcs.size} active proc(s)`,
-        hint: "Models in unaffected quota pools remain immediately usable.",
-      })
-    } else {
-      checks.push({
-        id: "process-pool",
-        label: "Worker Pool & Cooldowns",
-        status: "pass",
-        detail: `${this.activeProcs.size} active proc(s), ${this.idleSessions.length} idle session(s), warm spare: ${warmSpareReady ? "ready" : "standby"}`,
-        hint: null,
-      })
-    }
-
-    const hasFail = checks.some((c) => c.status === "fail")
-    const hasWarn = checks.some((c) => c.status === "warn")
-    const overall: "healthy" | "degraded" | "error" = hasFail
-      ? "error"
-      : hasWarn
-        ? "degraded"
-        : "healthy"
-
-    return {
-      ok: overall !== "error",
-      overall,
-      pluginVersion: PLUGIN_VERSION,
-      platform: this.platform,
-      binary: {
-        found: ver.ok,
-        path: ver.binaryPath,
-        version: ver.version,
-        error: ver.error,
-      },
-      auth: {
-        method: authMethod,
-        ok: authOk,
-        detail: authDetail,
-      },
-      catalog: {
-        source: this.catalogSource,
-        modelCount: this.catalog.length,
-        variantCount,
-        defaultContextLimit: this.defaultContextLimit,
-      },
-      relay: {
-        running: relayStatus.running,
-        port: relayStatus.port,
-        defaultCodeMode: this.defaultCodeMode,
-      },
-      pool: {
-        activeProcesses: this.activeProcs.size,
-        idleSessions: this.idleSessions.length,
-        warmSpareReady,
-        activeCooldowns,
-      },
-      checks,
-      checkedAt,
-    }
   }
 
   async setMode(sessionID: string, mode: AcpMode): Promise<SessionPublicState> {
@@ -2623,6 +1567,9 @@ export class SessionBridgeManager {
   async setCodeMode(sessionID: string, codeModeEnabled: boolean): Promise<SessionPublicState> {
     const s = this.getOrCreateSession(sessionID)
     s.codeModeEnabled = codeModeEnabled
+    if (!codeModeEnabled) {
+      s.lastRelayedToolCount = 0
+    }
     if (s.contextSnapshot) {
       const { mcpDescriptors, mcpSafeToOriginal } = codeModeEnabled
         ? buildDescriptors(s.contextSnapshot.tools, false)
@@ -2632,6 +1579,7 @@ export class SessionBridgeManager {
         mcpDescriptors,
         mcpSafeToOriginal,
       }
+      s.lastRelayedToolCount = mcpDescriptors.length
     }
     // Reset ACP session so agy re-fetches MCP tools/list cleanly on next turn
     await this.resetSession(sessionID)
@@ -2980,10 +1928,7 @@ export class SessionBridgeManager {
 
   async disposeAll(): Promise<void> {
     this.disposed = true
-    try {
-      this.discoveryAbort?.abort()
-      this.discoveryAbort = undefined
-    } catch {}
+    this.healthStore.abortDiscovery()
     this.clearWarmSpareTimer()
     // Let an in-flight spare warm settle, then dispose it so zero orphan procs leak.
     const warmLock = this.warmSpareLock
@@ -3544,19 +2489,7 @@ export class SessionBridgeManager {
           await this.runStorageSet(s.sessionID, s.acpSessionId)
         }
 
-        if (res?.models?.availableModels?.length || res?.configOptions?.length) {
-          const live = normalizeCatalog(buildModelCatalog(res))
-          if (live.length > 0 && catalogSignature(live) !== catalogSignature(this.catalog)) {
-            const updatedAt = Date.now()
-            this.catalog = live
-            sharedCatalog = live
-            sharedCatalogUpdatedAt = updatedAt
-            void this.persistCatalog(live, updatedAt)
-            if (!this.disposed) {
-              this.onCatalogChanged?.()
-            }
-          }
-        }
+        this.healthStore.adoptLiveSessionModels(res, this.disposed)
 
         const wireMode = this.resolveWireAcpMode(s)
         await proc.setMode(s.acpSessionId, wireMode).catch(() => {})
@@ -4645,7 +3578,7 @@ export class SessionBridgeManager {
         turn.abortedOnApiError = true
         if (isGlobalBreakerError(streamedErrorBanner)) {
           // Fatal/auth-level: trip the global breaker and tear the session down.
-          const rec = this.tripCircuitBreaker(streamedErrorBanner, "global")
+          const rec = this.healthStore.tripCircuitBreaker(streamedErrorBanner, "global")
           s.lastError = rec.reason
           void this.runStorageRemove(s.sessionID)
 
@@ -4677,7 +3610,7 @@ export class SessionBridgeManager {
           // session intact (proc, acpSessionId, and storage all preserved) so
           // switching to a healthy model in another pool resumes seamlessly.
           const bucket = quotaBucketForModel(s.lastModelId ?? "")
-          const rec = this.tripCircuitBreaker(streamedErrorBanner, bucket)
+          const rec = this.healthStore.tripCircuitBreaker(streamedErrorBanner, bucket)
           s.lastError = rec.reason
           if (s.proc && !s.proc.isClosed && s.acpSessionId) {
             s.proc.notifyCancel(s.acpSessionId)
@@ -5123,7 +4056,7 @@ export class SessionBridgeManager {
   ): void {
     turn.abortedOnApiError = true
     if (isGlobalBreakerError(errorMessage)) {
-      const rec = this.tripCircuitBreaker(errorMessage, "global")
+      const rec = this.healthStore.tripCircuitBreaker(errorMessage, "global")
       s.lastError = rec.reason
       void this.runStorageRemove(s.sessionID)
       this.intentionallyDisposed.add(proc)
@@ -5144,7 +4077,7 @@ export class SessionBridgeManager {
         "api_error_halted",
       )
     } else {
-      const rec = this.tripCircuitBreaker(
+      const rec = this.healthStore.tripCircuitBreaker(
         errorMessage,
         quotaBucketForModel(s.lastModelId ?? modelID),
       )
@@ -5195,8 +4128,8 @@ export class SessionBridgeManager {
       return { stream: this.createImmediateTextStream(fallback, "title_fallback") }
     }
 
-    await this.loadPersistedCooldown()
-    const activeCooldown = this.cooldownForModel(modelID)
+    await this.healthStore.loadPersistedCooldown()
+    const activeCooldown = this.healthStore.cooldownForModel(modelID)
     if (activeCooldown) {
       const secs = Math.ceil((activeCooldown.until - Date.now()) / 1000)
       return {
@@ -5210,7 +4143,7 @@ export class SessionBridgeManager {
     const s = this.sessions.get(sessionID)
     const cwd = s?.cwd ?? this.defaultCwd
     const auxBlocks = buildAuxiliaryPromptBlocks(options.prompt)
-    const target = resolveAcpModelTarget(this.catalog, modelID, variant)
+    const target = resolveAcpModelTarget(this.healthStore.getModels(), modelID, variant)
 
     let partSeq = 0
     let openTextId: string | undefined
@@ -5304,7 +4237,7 @@ export class SessionBridgeManager {
               const auxBanner = extractStreamedApiErrorBanner(text)
               if (auxBanner) {
                 finished = true
-                this.tripCircuitBreaker(
+                this.healthStore.tripCircuitBreaker(
                   auxBanner,
                   isGlobalBreakerError(auxBanner) ? "global" : quotaBucketForModel(modelID),
                 )
@@ -5409,7 +4342,7 @@ export class SessionBridgeManager {
             finished = true
             const error = err instanceof Error ? err : new Error(String(err))
             if (API_ERROR_ABORT_PATTERN.test(error.message)) {
-              this.tripCircuitBreaker(
+              this.healthStore.tripCircuitBreaker(
                 error.message,
                 isGlobalBreakerError(error.message) ? "global" : quotaBucketForModel(modelID),
               )
@@ -5641,12 +4574,12 @@ export class SessionBridgeManager {
           }
         }
 
-        await bridge.loadPersistedCooldown()
+        await bridge.healthStore.loadPersistedCooldown()
 
         // Per-pool breaker: the global cooldown blocks everything, otherwise
         // only the current turn's quota pool is gated — switching pools works
         // with zero lockout.
-        const activeCooldown = bridge.cooldownForModel(modelID)
+        const activeCooldown = bridge.healthStore.cooldownForModel(modelID)
         if (activeCooldown) {
           const secs = Math.ceil((activeCooldown.until - Date.now()) / 1000)
           return {
@@ -5728,7 +4661,7 @@ export class SessionBridgeManager {
         // recheck AFTER the barrier (and before ensureAcpSession) so the
         // follow-up is blocked for that pool while unrelated pools proceed.
         {
-          const postSettleCooldown = bridge.cooldownForModel(modelID)
+          const postSettleCooldown = bridge.healthStore.cooldownForModel(modelID)
           if (postSettleCooldown) {
             const secs = Math.ceil((postSettleCooldown.until - Date.now()) / 1000)
             return {
@@ -5838,7 +4771,7 @@ export class SessionBridgeManager {
         let ensuredGeneration = s.startGeneration
 
         // Apply model + thinking level target and sync effective ACP mode
-        const target = resolveAcpModelTarget(bridge.catalog, modelID, variant)
+        const target = resolveAcpModelTarget(bridge.healthStore.getModels(), modelID, variant)
         let modelApplyError: string | undefined
         const applyModelAndMode = async (): Promise<void> => {
           modelApplyError = undefined
