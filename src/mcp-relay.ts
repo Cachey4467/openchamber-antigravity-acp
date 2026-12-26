@@ -1,6 +1,7 @@
 import http from "node:http"
 import crypto from "node:crypto"
 import { stripUnsafeInternalLines } from "./history-sanitizer.js"
+import { PLUGIN_VERSION } from "./version.js"
 
 export interface McpToolDescriptor {
   readonly name: string
@@ -270,7 +271,7 @@ export class McpRelayServer {
           serverInfo: {
             name: "opencode-relay",
             title: "OpenCode Code Mode & Tool Relay",
-            version: "0.2.2",
+            version: PLUGIN_VERSION,
           },
           instructions:
             (customInstructions ? stripUnsafeInternalLines(customInstructions) : "") ||

@@ -10,15 +10,14 @@
    bun install
    ```
 
-2. Run typecheck, unit/integration tests, and the GUI bundle build:
+2. Run server and Psychoscript GUI typechecks plus unit/integration tests:
 
    ```bash
    bun run typecheck
    bun test
-   bun run build
    ```
 
-3. Test locally in OpenCode v2 by copying `src/`, `dist/`, and `package.json` (with `node_modules` linked or installed) into `~/.config/opencode/plugins/openchamber-antigravity-acp` (note: OpenCode skips symlinked top-level plugin folders during directory auto-discovery, or reference the directory explicitly in `opencode.json` `"plugins"`), then restart the OpenCode service:
+3. Test locally in OpenCode v2 by copying `src/`, `gui/`, and `package.json` (with `node_modules` linked or installed) into `~/.config/opencode/plugins/openchamber-antigravity-acp` (note: OpenCode skips symlinked top-level plugin folders during directory auto-discovery, or reference the directory explicitly in `opencode.json` `"plugins"`), then restart the OpenCode service:
 
    ```bash
    opencode service restart
@@ -34,10 +33,11 @@ Pull requests must preserve these invariants:
 - **Cross-platform compatibility:** Guard POSIX-only helpers (such as `SUDO_ASKPASS` redirection) on `win32`, keep `windowsHide: true` on child spawns, and verify tests remain green across Linux, macOS, and Windows.
 - **Fail-fast on upstream quota/auth errors:** Never add automatic retry loops on `429`, `403`, `RESOURCE_EXHAUSTED`, or `PERMISSION_DENIED` responses.
 - **Zero leaked child processes:** Every spawned `AcpProcess` (including model discovery, warm spares, and auxiliary compaction workers) must remain registered with the parent-exit reaper and disposable via `disposeAll()`.
+- **Psychoscript GUI & version parity:** Keep `gui/plugin.toml` compliant with `@opencode/plugin/gui-experimental/plugin.schema.json`, keep its `version` aligned with `package.json`, and run all `Server.RpcAsync` calls inside tracked async contexts (`task.spawn` or async handlers).
 
 ## Submitting Changes
 
 1. Fork the repository and create a topic branch (`git checkout -b fix/my-change`).
 2. Add regression tests in `test/` covering the behavior across relevant host/OS scenarios.
-3. Verify `bun run typecheck`, `bun test`, and `bun run build` all pass.
+3. Verify `bun run typecheck` and `bun test` both pass.
 4. Open a pull request describing the root cause, the design choice, and how it was verified.

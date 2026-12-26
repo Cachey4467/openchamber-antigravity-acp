@@ -140,10 +140,10 @@ Registered server-side via OpenCode's `command.transform` API, so they work in *
 | `/agy-reset` | Dispose and reset the active `agy acp` child process for the current session. |
 | `/agy-reload` | Force live model & reasoning-effort discovery from `agy acp` and reload OpenCode providers. |
 
-#### Programmatic Controls & RPC Routes
+#### OpenCode Desktop Popover, Programmatic Controls & RPC Routes
 
-- **OpenCode Desktop (2.3.x to 2.5.x):** Click the **`ACP`** pill above the composer to switch Approval Modes, toggle `+ Code Mode` vs `Pure ACP`, or reload models.
-- **OpenChamber / HTTP API:** Drive runtime state programmatically via OpenCode's plugin RPC routes (`POST /api/rpc/antigravity-acp/<method>?directory=<workspace>` with `{"input": ...}`):
+- **OpenCode Desktop (2.6.7+ Psychoscript GUI, local & remote servers):** Exports a native Psychoscript GUI (`gui/plugin.toml` + `gui/init.ts`, served automatically over `/api/plugin/gui?include=files` to remote Desktop and Web clients). Click the **`ACP`** pill above the composer to inspect live connection state, switch Approval Modes (`Auto`, `Accept edits`, `Ask`, `Plan`), toggle `+ Code Mode` vs `Pure ACP`, view live Gemini & Claude/GPT 5-hour and weekly remaining quota bars with reset countdowns, reset the active ACP session, or reload models. Also adds `Antigravity ACP: Reset Session`, `Antigravity ACP: Reload Models`, and `Antigravity ACP: Refresh Quota` to the Desktop Command Palette.
+- **OpenChamber / HTTP API:** Drive runtime state programmatically via OpenCode's plugin RPC routes (`POST /api/rpc/antigravity-acp/<method>?location[directory]=<workspace>` with `{"input": ...}`):
   - `getState` (`{ sessionID }`)
   - `setMode` (`{ sessionID, mode: "auto" | "accept-edits" | "default" | "plan" }`)
   - `setCodeMode` (`{ sessionID, codeModeEnabled: boolean }`)
@@ -160,7 +160,6 @@ Registered server-side via OpenCode's `command.transform` API, so they work in *
 bun install
 bun run typecheck
 bun test
-bun run build
 ```
 
 See [CONTRIBUTING.md](./CONTRIBUTING.md) for architectural invariants and [SECURITY.md](./SECURITY.md) for the security model and vulnerability reporting.

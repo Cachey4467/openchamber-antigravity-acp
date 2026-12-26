@@ -29,6 +29,7 @@ import {
   resetSharedCatalogForTests,
 } from "../src/session-bridge.js"
 import { DynamicTitleTranslator } from "../src/title-translator.js"
+import { PLUGIN_VERSION } from "../src/version.js"
 
 function makeCtx(opts?: {
   readonly pluginOptions?: Record<string, unknown>
@@ -1149,5 +1150,66 @@ describe("Universal Scenario 6: v0.4.0 Slash Commands, Live Quota Parsing, Prose
     emitEvent(null)
     releaseScope()
     await scopeDone
+  })
+})
+
+describe("Universal Scenario 7: v0.5.0 Psychoscript GUI Manifest Contract & Single-Source Version Sync", () => {
+  test("gui/plugin.toml conforms to @opencode/plugin/gui-experimental/plugin.schema.json and stays version-synced with package.json & PLUGIN_VERSION", () => {
+    const repoRoot = path.resolve(import.meta.dir, "..")
+    const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "package.json"), "utf8"))
+    const schema = JSON.parse(
+      fs.readFileSync(
+        path.join(
+          repoRoot,
+          "node_modules",
+          "@opencode",
+          "plugin",
+          "gui-experimental",
+          "plugin.schema.json",
+        ),
+        "utf8",
+      ),
+    )
+
+    expect(PLUGIN_VERSION).toBe(pkg.version)
+    expect(pkg.exports["./gui-experimental"]).toBe("./gui/plugin.toml")
+    expect(pkg.files).toContain("gui")
+    expect(pkg.files).not.toContain("dist")
+
+    const tomlPath = path.join(repoRoot, "gui", "plugin.toml")
+    expect(fs.existsSync(tomlPath)).toBe(true)
+    const manifest = Bun.TOML.parse(fs.readFileSync(tomlPath, "utf8")) as Record<string, any>
+
+    for (const reqKey of schema.required as string[]) {
+      expect(manifest[reqKey]).toBeDefined()
+    }
+    const allowedKeys = new Set(Object.keys(schema.properties ?? {}))
+    for (const key of Object.keys(manifest)) {
+      expect(allowedKeys.has(key)).toBe(true)
+    }
+
+    expect(manifest.id).toBe(ACP_PROVIDER_ID)
+    expect(new RegExp(schema.properties.id.pattern).test(manifest.id)).toBe(true)
+    expect(manifest.version).toBe(pkg.version)
+    expect(new RegExp(schema.properties.version.pattern).test(manifest.version)).toBe(true)
+    expect(new RegExp(schema.properties.contract.pattern).test(manifest.contract)).toBe(true)
+
+    const entryRel = String(manifest.entry ?? schema.properties.entry.default)
+    expect(new RegExp(schema.properties.entry.pattern).test(entryRel)).toBe(true)
+    const entryAbs = path.join(repoRoot, "gui", entryRel)
+    expect(fs.existsSync(entryAbs)).toBe(true)
+
+    const allowedCaps = new Set<string>(schema.properties.capabilities.items.enum)
+    expect(Array.isArray(manifest.capabilities)).toBe(true)
+    expect(manifest.capabilities).toContain("server-rpc")
+    for (const cap of manifest.capabilities) {
+      expect(allowedCaps.has(cap)).toBe(true)
+    }
+
+    const initSource = fs.readFileSync(entryAbs, "utf8")
+    expect(initSource).toContain("plugin.defineWindow")
+    expect(initSource).toContain('"getUsage"')
+    expect(initSource).toContain('"resetSession"')
+    expect(initSource).toContain('"reloadModels"')
   })
 })

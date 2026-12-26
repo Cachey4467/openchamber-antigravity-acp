@@ -1,0 +1,10 @@
+#:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
+id = "antigravity-acp"
+name = "Antigravity ACP"
+version = "0.5.0"
+contract = "1.22"
+description = "Antigravity ACP controls: live session status, approval mode, Code Mode vs Pure ACP bridge, subscription quota bars, and model reload."
+entry = "init.ts"
+capabilities = ["server-rpc"]
+homepage = "https://github.com/Cachey4467/openchamber-antigravity-acp#readme"
+license = "MIT"

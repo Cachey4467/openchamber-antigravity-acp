@@ -4,6 +4,7 @@ import os from "node:os"
 import path from "node:path"
 import { StringDecoder } from "node:string_decoder"
 import type { AcpQuotaBucket, AcpQuotaGroup, AcpQuotaUsage } from "./rpc.js"
+import { PLUGIN_VERSION } from "./version.js"
 
 export class AgyNotFoundError extends Error {
   constructor(binary: string) {
@@ -924,7 +925,7 @@ export class AcpProcess {
       {
         protocolVersion: 1,
         clientCapabilities,
-        clientInfo: { name: "acp-bridge", version: "0.2.2" },
+        clientInfo: { name: "acp-bridge", version: PLUGIN_VERSION },
       },
       20_000,
     )
