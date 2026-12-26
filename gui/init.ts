@@ -41,6 +41,31 @@ interface AcpQuotaUsage {
   readonly fetchedAt: number
 }
 
+interface AcpDiagnosticsReport {
+  readonly ok: boolean
+  readonly overall: "healthy" | "degraded" | "error"
+  readonly pluginVersion: string
+  readonly binary: {
+    readonly found: boolean
+    readonly path: string
+    readonly version: string | null
+    readonly error: string | null
+  }
+  readonly catalog: {
+    readonly source: "live" | "cache" | "fallback"
+    readonly modelCount: number
+    readonly variantCount: number
+    readonly defaultContextLimit: number
+  }
+  readonly checks: readonly {
+    readonly id: string
+    readonly label: string
+    readonly status: "pass" | "warn" | "fail"
+    readonly detail: string
+    readonly hint: string | null
+  }[]
+}
+
 const ACP_PROVIDER_ID = "antigravity-acp"
 const ERROR_BACKOFF_MS = 10_000
 const MENU_FRESH_MS = 2_500
@@ -235,6 +260,26 @@ export default plugin.defineWindow((ctx) => {
     )
     if (!res.ok) throw new Error(res.error || res.text || "Quota RPC failed")
     return unwrapRpc<AcpQuotaUsage>(res.json)
+  }
+
+  async function rpcDiagnostics(
+    sessionID?: string,
+    directory?: string,
+  ): Promise<AcpDiagnosticsReport> {
+    const res = await Server.RpcAsync<AcpDiagnosticsReport, Record<string, unknown>>(
+      ACP_PROVIDER_ID,
+      "getDiagnostics",
+      {
+        ...(sessionID ? { sessionID } : {}),
+        forceUsage: true,
+      },
+      {
+        directory,
+        timeout: 25,
+      },
+    )
+    if (!res.ok) throw new Error(res.error || res.text || "Diagnostics RPC failed")
+    return unwrapRpc<AcpDiagnosticsReport>(res.json)
   }
 
   const updateSessionState = (sessionID: string, next: AcpSessionState, gen?: number) => {
@@ -1161,6 +1206,40 @@ export default plugin.defineWindow((ctx) => {
       } catch (err) {
         if (disposed) return
         Toast.Error("Antigravity quota check failed", fmtErr(err))
+      }
+    },
+  })
+
+  ctx.AddCommand({
+    id: "doctor",
+    title: "Antigravity ACP: Run Health Diagnostics",
+    section: "model",
+    async run() {
+      const target = currentSessionTarget()
+      try {
+        const report = await rpcDiagnostics(target?.sessionID, target?.directory)
+        if (disposed) return
+        const failing = report.checks.find((c) => c.status === "fail")
+        if (failing) {
+          Toast.Error(
+            `Antigravity ACP: ${failing.label} failed`,
+            failing.hint ? `${failing.detail} — ${failing.hint}` : failing.detail,
+          )
+          return
+        }
+        const warning = report.checks.find((c) => c.status === "warn")
+        const summary = [
+          report.binary.version ? `agy v${report.binary.version}` : "agy OK",
+          `${report.catalog.modelCount} models (${report.catalog.variantCount} targets)`,
+          warning ? `${warning.label}: ${warning.detail}` : "All checks passed",
+        ].join(" · ")
+        Toast.Success(
+          report.overall === "degraded" ? "Antigravity ACP (Degraded)" : "Antigravity ACP Healthy",
+          summary,
+        )
+      } catch (err) {
+        if (disposed) return
+        Toast.Error("Antigravity diagnostics failed", fmtErr(err))
       }
     },
   })

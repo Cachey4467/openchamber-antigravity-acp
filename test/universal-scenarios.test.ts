@@ -9,6 +9,8 @@ import {
   buildAgySpawnEnv,
   buildWindowsSpawnInvocation,
   parseAgyUsageOutput,
+  parseAgyVersionOutput,
+  queryAgyVersion,
   resolveAgyBinary,
   resolvePromptInactivityTimeoutMs,
 } from "../src/acp-client.js"
@@ -23,7 +25,11 @@ import {
   extractStreamedApiErrorBanner,
   isSyntheticRestartAfterError,
 } from "../src/history-sanitizer.js"
-import pluginEntry, { formatAcpStatusNotice, formatAcpUsageNotice } from "../src/index.js"
+import pluginEntry, {
+  formatAcpDiagnosticsNotice,
+  formatAcpStatusNotice,
+  formatAcpUsageNotice,
+} from "../src/index.js"
 import {
   ACP_DEFAULT_CONTEXT_LIMIT,
   SessionBridgeManager,
@@ -1072,10 +1078,11 @@ describe("Universal Scenario 6: v0.4.0 Slash Commands, Live Quota Parsing, Prose
         }),
       ),
     )
-    await waitFor(() => registeredCommands.size >= 6)
+    await waitFor(() => registeredCommands.size >= 7)
 
     expect([...registeredCommands.keys()].sort()).toEqual([
       "agy-bridge",
+      "agy-doctor",
       "agy-mode",
       "agy-reload",
       "agy-reset",
@@ -1573,6 +1580,295 @@ rl.on("line", (line) => {
       }
     } finally {
       await proc2.dispose()
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+    }
+  })
+})
+
+describe("Universal Scenario 9: v0.8.0 End-to-End Health Diagnostics (/agy-doctor & getDiagnostics RPC) + agy 1.6+ Alignment", () => {
+  afterEach(() => {
+    resetSharedCatalogForTests()
+    delete process.env.ANTIGRAVITY_ACP_AUTH_METHOD
+    delete process.env.GEMINI_API_KEY
+    delete process.env.AGY_BIN
+  })
+
+  test("parseAgyVersionOutput & queryAgyVersion handle real CLI executables and missing-binary ENOENT", async () => {
+    expect(parseAgyVersionOutput("1.6.4\n")).toBe("1.6.4")
+    expect(parseAgyVersionOutput("Antigravity CLI v1.6.5-rc.1 (linux/amd64)")).toBe("1.6.5-rc.1")
+    expect(parseAgyVersionOutput("   ")).toBeNull()
+
+    const missing = await queryAgyVersion({
+      binaryPath: path.join(os.tmpdir(), "non-existent-agy-binary-xyz-999"),
+    })
+    expect(missing.ok).toBe(false)
+    expect(missing.error).toContain("not found")
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "acp-ver-"))
+    const script = path.join(tmpDir, "fake-ver.mjs")
+    fs.writeFileSync(script, '#!/usr/bin/env node\nprocess.stdout.write("1.6.4\\n")\n', {
+      mode: 0o755,
+    })
+    let bin = script
+    if (process.platform === "win32") {
+      const cmd = path.join(tmpDir, "fake-ver.cmd")
+      fs.writeFileSync(cmd, `@"${process.execPath}" "${script}" %*\r\n`)
+      bin = cmd
+    }
+    try {
+      const okProbe = await queryAgyVersion({ binaryPath: bin })
+      expect(okProbe.ok).toBe(true)
+      expect(okProbe.version).toBe("1.6.4")
+      expect(okProbe.error).toBeNull()
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+    }
+  })
+
+  test("getDiagnostics reports healthy, degraded (low quota), and error (missing CLI / missing API key / logged out) states with zero PII", async () => {
+    // 1. Healthy live state
+    const healthyBridge = new SessionBridgeManager(makeCtx(), "/tmp/acp-universal-test", undefined, {
+      queryVersion: async () => ({
+        ok: true,
+        binaryPath: "/usr/local/bin/agy",
+        version: "1.6.4",
+        error: null,
+      }),
+      queryUsage: async () => ({
+        ok: true,
+        fetchedAt: Date.now(),
+        rawText: "",
+        error: null,
+        groups: [
+          {
+            name: "Gemini Models",
+            description: null,
+            buckets: [
+              {
+                id: "gemini-5h",
+                name: "Five Hour Limit Remaining",
+                window: "5h",
+                remainingFraction: 0.91,
+                remainingPercent: 91,
+                resetTime: "2026-12-27T02:00:00Z",
+                description: null,
+              },
+            ],
+          },
+        ],
+      }),
+      discoverModels: async () => [
+        {
+          id: "gemini-4-neon",
+          name: "Gemini Neon",
+          family: "gemini-4-neon",
+          defaultAcpModelId: "gemini-4-neon-high",
+          variants: [
+            { id: "low", acpModelId: "gemini-4-neon-low", thoughtLevel: "low" },
+            { id: "high", acpModelId: "gemini-4-neon-high", thoughtLevel: "high" },
+          ],
+        },
+      ],
+    })
+    await healthyBridge.refreshModels({ force: true })
+    await healthyBridge.mcpRelay.start()
+
+    const healthyReport = await healthyBridge.getDiagnostics()
+    expect(healthyReport.ok).toBe(true)
+    expect(healthyReport.overall).toBe("healthy")
+    expect(healthyReport.pluginVersion).toBe(PLUGIN_VERSION)
+    expect(healthyReport.binary.version).toBe("1.6.4")
+    expect(healthyReport.catalog.source).toBe("live")
+    expect(healthyReport.catalog.modelCount).toBe(1)
+    expect(healthyReport.catalog.variantCount).toBe(2)
+    expect(healthyReport.relay.running).toBe(true)
+    expect(healthyReport.relay.port).toBeGreaterThan(0)
+    const formatted = formatAcpDiagnosticsNotice(healthyReport)
+    expect(formatted).toContain(ACP_COMMAND_NOTICE_PREFIX)
+    expect(formatted).toContain("**HEALTHY**")
+    expect(formatted).toContain("v1.6.4")
+    await healthyBridge.disposeAll()
+
+    resetSharedCatalogForTests()
+
+    // 2. Degraded state (quota <= 15%)
+    const degradedBridge = new SessionBridgeManager(makeCtx(), "/tmp/acp-universal-test", undefined, {
+      queryVersion: async () => ({
+        ok: true,
+        binaryPath: "/usr/local/bin/agy",
+        version: "1.6.4",
+        error: null,
+      }),
+      queryUsage: async () => ({
+        ok: true,
+        fetchedAt: Date.now(),
+        rawText: "",
+        error: null,
+        groups: [
+          {
+            name: "Claude and GPT models",
+            description: null,
+            buckets: [
+              {
+                id: "3p-5h",
+                name: "Five Hour Limit Remaining",
+                window: "5h",
+                remainingFraction: 0.08,
+                remainingPercent: 8,
+                resetTime: null,
+                description: null,
+              },
+            ],
+          },
+        ],
+      }),
+    })
+    const degReport = await degradedBridge.getDiagnostics()
+    expect(degReport.ok).toBe(true)
+    expect(degReport.overall).toBe("degraded")
+    expect(degReport.checks.find((c) => c.id === "quota-pools")?.status).toBe("warn")
+    await degradedBridge.disposeAll()
+
+    // 3. Error state (missing GEMINI_API_KEY when gemini-api-key auth selected)
+    process.env.ANTIGRAVITY_ACP_AUTH_METHOD = "gemini-api-key"
+    delete process.env.GEMINI_API_KEY
+    const errBridge = new SessionBridgeManager(makeCtx(), "/tmp/acp-universal-test", undefined, {
+      queryVersion: async () => ({
+        ok: true,
+        binaryPath: "/usr/local/bin/agy",
+        version: "1.6.4",
+        error: null,
+      }),
+    })
+    const errReport = await errBridge.getDiagnostics()
+    expect(errReport.ok).toBe(false)
+    expect(errReport.overall).toBe("error")
+    expect(errReport.checks.find((c) => c.id === "acp-auth")?.status).toBe("fail")
+    expect(errReport.checks.find((c) => c.id === "acp-auth")?.hint).toContain("GEMINI_API_KEY")
+    await errBridge.disposeAll()
+  })
+
+  test("/agy-doctor slash command, getDiagnostics RPC, and audio input modality register cleanly on pluginEntry", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "acp-doc-cmd-"))
+    const fakeCli = path.join(tmpDir, "fake-doc-agy.mjs")
+    fs.writeFileSync(
+      fakeCli,
+      `#!/usr/bin/env node
+const args = process.argv.slice(2)
+if (args.includes("--version")) {
+  process.stdout.write("1.6.4\\n")
+  process.exit(0)
+}
+if (args[0] === "usage") {
+  process.stdout.write(JSON.stringify({
+    command: {
+      data: {
+        groups: [
+          {
+            name: "Gemini Models",
+            buckets: [{ id: "gemini-5h", name: "Five Hour Limit Remaining", window: "5h", remaining_fraction: 0.94 }]
+          }
+        ]
+      }
+    }
+  }) + "\\n")
+  process.exit(0)
+}
+process.exit(0)
+`,
+      { mode: 0o755 },
+    )
+    if (process.platform === "win32") {
+      const cmd = path.join(tmpDir, "fake-doc-agy.cmd")
+      fs.writeFileSync(cmd, `@"${process.execPath}" "${fakeCli}" %*\r\n`)
+      process.env.AGY_BIN = cmd
+    } else {
+      process.env.AGY_BIN = fakeCli
+    }
+
+    const { Stream } = await import("effect")
+    const commands = new Map<string, any>()
+    const notices: string[] = []
+    let registeredRpcHandlers: Record<string, any> = {}
+    let providerModels: any[] = []
+
+    const baseCtx = makeCtx()
+    const fullCtx = {
+      ...baseCtx,
+      provider: {
+        transform: (cb: (editor: any) => void) =>
+          Effect.sync(() => {
+            cb({
+              get: () => undefined,
+              remove: () => {},
+              add: (entry: any) => {
+                providerModels = entry.models
+              },
+            })
+          }),
+        reload: () => Effect.void,
+      },
+      model: { ...baseCtx.model, transform: () => Effect.void },
+      aisdk: { hook: () => Effect.void },
+      session: {
+        ...baseCtx.session,
+        hook: () => Effect.void,
+        synthetic: (args: { text: string }) =>
+          Effect.sync(() => {
+            notices.push(args.text)
+          }),
+      },
+      rpc: {
+        register: (_def: any, handlers: Record<string, any>) =>
+          Effect.sync(() => {
+            registeredRpcHandlers = handlers
+          }),
+      },
+      command: {
+        transform: (cb: (editor: any) => void) =>
+          Effect.sync(() => {
+            cb({
+              add: (cmd: any) => {
+                commands.set(cmd.name, cmd)
+              },
+            })
+          }),
+      },
+      event: { subscribe: () => Stream.empty },
+    } as any
+
+    let releaseScope!: () => void
+    const scopeDone = Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* pluginEntry.effect(fullCtx)
+          yield* Effect.promise(
+            () =>
+              new Promise<void>((r) => {
+                releaseScope = r
+              }),
+          )
+        }),
+      ),
+    )
+    await waitFor(() => commands.has("agy-doctor") && typeof releaseScope === "function")
+
+    try {
+      expect(providerModels.length).toBe(8)
+      for (const m of providerModels) {
+        expect(m.capabilities.input).toEqual(["text", "image", "audio"])
+      }
+      expect(typeof registeredRpcHandlers.getDiagnostics).toBe("function")
+      expect(commands.has("agy-doctor")).toBe(true)
+
+      await Effect.runPromise(commands.get("agy-doctor").execute({ sessionID: "ses-doc-1" }))
+      expect(notices.length).toBe(1)
+      expect(notices[0]).toContain("Health Diagnostics")
+      expect(notices[0]).toContain("**HEALTHY**")
+      expect(notices[0]).toContain("v1.6.4")
+    } finally {
+      releaseScope()
+      await scopeDone
       fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
     }
   })

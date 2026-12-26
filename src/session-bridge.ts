@@ -18,6 +18,8 @@ import {
   buildWindowsSpawnInvocation,
   discoverAcpModels,
   queryAgyQuotaUsage,
+  queryAgyVersion,
+  resolveAcpAuthMethod,
   resolveAcpModelTarget,
   resolveAgyBinary,
   resolvePromptInactivityTimeoutMs,
@@ -30,6 +32,7 @@ import {
   type AcpProcessOptions,
   type AcpPromptResult,
   type AcpSessionUpdate,
+  type AgyVersionProbe,
 } from "./acp-client.js"
 import {
   ACP_PROVIDER_ID,
@@ -67,7 +70,8 @@ import {
   parseSudoSecretCommand,
   type ParsedSudoSecretCommand,
 } from "./sudo-secret.js"
-import type { AcpQuotaUsage } from "./rpc.js"
+import type { AcpDiagnosticCheck, AcpDiagnosticsReport, AcpQuotaUsage } from "./rpc.js"
+import { PLUGIN_VERSION } from "./version.js"
 
 export type AcpMode = "auto" | "accept-edits" | "default" | "plan"
 
@@ -569,11 +573,13 @@ function isGlobalBreakerError(message: string): boolean {
 }
 
 let sharedCatalog: readonly AcpDiscoveredModel[] | undefined
+let sharedCatalogSource: "live" | "cache" | undefined
 let sharedCatalogUpdatedAt = 0
 let sharedDiscoveryPromise: Promise<readonly AcpDiscoveredModel[]> | undefined
 
 export function resetSharedCatalogForTests(): void {
   sharedCatalog = undefined
+  sharedCatalogSource = undefined
   sharedCatalogUpdatedAt = 0
   sharedDiscoveryPromise = undefined
 }
@@ -979,11 +985,13 @@ export class SessionBridgeManager {
   readonly mcpRelay: McpRelayServer
   private sessions = new Map<string, BridgeSession>()
   private catalog: readonly AcpDiscoveredModel[] = FALLBACK_MODELS
+  private catalogSource: "live" | "cache" | "fallback" = "fallback"
   private onStateChanged?: (sessionID: string) => void
   private onCatalogChanged?: () => void
   private discoverModelsFn: (cwd: string, signal?: AbortSignal) => Promise<readonly AcpDiscoveredModel[]>
   private discoveryAbort?: AbortController
   private queryUsageFn: () => Promise<AcpQuotaUsage>
+  private queryVersionFn: () => Promise<AgyVersionProbe>
   private cachedUsage?: AcpQuotaUsage
   private inFlightUsage?: Promise<AcpQuotaUsage>
   private createProcFn: (options: AcpProcessOptions) => AcpProcess
@@ -1030,6 +1038,7 @@ export class SessionBridgeManager {
       readonly onCatalogChanged?: () => void
       readonly discoverModels?: (cwd: string) => Promise<readonly AcpDiscoveredModel[]>
       readonly queryUsage?: () => Promise<AcpQuotaUsage>
+      readonly queryVersion?: () => Promise<AgyVersionProbe>
       /** Injectable proc factory for tests; defaults to real `AcpProcess`. */
       readonly createProc?: (options: AcpProcessOptions) => AcpProcess
       readonly titleTranslator?: DynamicTitleTranslator
@@ -1053,6 +1062,7 @@ export class SessionBridgeManager {
     this.discoverModelsFn =
       options?.discoverModels ?? ((cwd, signal) => discoverAcpModels(cwd, { signal }))
     this.queryUsageFn = options?.queryUsage ?? (() => queryAgyQuotaUsage())
+    this.queryVersionFn = options?.queryVersion ?? (() => queryAgyVersion())
     this.createProcFn = options?.createProc ?? ((opts) => new AcpProcess(opts))
     this.titleTranslator = options?.titleTranslator ?? new DynamicTitleTranslator(ctx, options?.titleOptions)
     const pluginOpts = (ctx as any)?.options
@@ -1115,6 +1125,7 @@ export class SessionBridgeManager {
     )
     if (sharedCatalog && sharedCatalog.length > 0) {
       this.catalog = sharedCatalog
+      this.catalogSource = sharedCatalogSource ?? "cache"
     }
     this.mcpRelay = new McpRelayServer({
       getTools: (sessionID) => {
@@ -1237,6 +1248,7 @@ export class SessionBridgeManager {
     if (sharedCatalog && sharedCatalog.length > 0) {
       const prevSig = catalogSignature(this.catalog)
       this.catalog = sharedCatalog
+      this.catalogSource = sharedCatalogSource ?? "cache"
       return {
         stale: Date.now() - sharedCatalogUpdatedAt > MODEL_CATALOG_TTL_MS,
         changed: prevSig !== catalogSignature(sharedCatalog),
@@ -1252,8 +1264,10 @@ export class SessionBridgeManager {
         const updatedAt = typeof raw.updatedAt === "number" ? raw.updatedAt : 0
         const prevSig = catalogSignature(this.catalog)
         sharedCatalog = normalized
+        sharedCatalogSource = "cache"
         sharedCatalogUpdatedAt = updatedAt
         this.catalog = normalized
+        this.catalogSource = "cache"
         return {
           stale: Date.now() - updatedAt > MODEL_CATALOG_TTL_MS,
           changed: prevSig !== catalogSignature(normalized),
@@ -1290,6 +1304,7 @@ export class SessionBridgeManager {
     ) {
       const changed = catalogSignature(this.catalog) !== catalogSignature(sharedCatalog)
       this.catalog = sharedCatalog
+      this.catalogSource = sharedCatalogSource ?? "live"
       return { models: this.catalog, changed }
     }
 
@@ -1302,6 +1317,7 @@ export class SessionBridgeManager {
         if (normalized.length > 0) {
           const updatedAt = Date.now()
           sharedCatalog = normalized
+          sharedCatalogSource = "live"
           sharedCatalogUpdatedAt = updatedAt
           await this.persistCatalog(normalized, updatedAt)
         }
@@ -1319,6 +1335,7 @@ export class SessionBridgeManager {
 
     const prevSig = catalogSignature(this.catalog)
     this.catalog = normalized
+    this.catalogSource = "live"
     const changed = prevSig !== catalogSignature(normalized)
     return { models: normalized, changed }
   }
@@ -2342,6 +2359,247 @@ export class SessionBridgeManager {
       relayedToolCount: s?.contextSnapshot?.mcpDescriptors.length ?? 0,
       lastError: s?.lastError ?? null,
       cooldownUntil: this.activeCooldownForSession(s)?.until ?? null,
+    }
+  }
+
+  async getDiagnostics(options?: {
+    readonly sessionID?: string
+    readonly forceUsage?: boolean
+  }): Promise<AcpDiagnosticsReport> {
+    const checkedAt = Date.now()
+    try {
+      await this.loadPersistedCooldown()
+    } catch {}
+
+    const checks: AcpDiagnosticCheck[] = []
+    const ver = await this.queryVersionFn()
+    if (ver.ok) {
+      checks.push({
+        id: "agy-binary",
+        label: "Antigravity CLI",
+        status: "pass",
+        detail: `v${ver.version} (${ver.binaryPath})`,
+        hint: null,
+      })
+    } else {
+      checks.push({
+        id: "agy-binary",
+        label: "Antigravity CLI",
+        status: "fail",
+        detail: ver.error ?? `Unable to execute "${ver.binaryPath}"`,
+        hint: "Install Antigravity CLI (agy) or set AGY_BIN to its full executable path.",
+      })
+    }
+
+    const authMethod = resolveAcpAuthMethod()
+    let authOk = false
+    let authDetail = ""
+    let usageRes: AcpQuotaUsage | undefined
+
+    if (!ver.ok) {
+      authDetail = `${authMethod} (skipped while Antigravity CLI is unavailable)`
+      checks.push({
+        id: "acp-auth",
+        label: "Authentication",
+        status: "warn",
+        detail: authDetail,
+        hint: null,
+      })
+    } else if (authMethod === "gemini-api-key") {
+      authOk = Boolean(process.env.GEMINI_API_KEY?.trim())
+      authDetail = authOk
+        ? "gemini-api-key (GEMINI_API_KEY present in server environment)"
+        : "gemini-api-key selected, but GEMINI_API_KEY is missing"
+      checks.push({
+        id: "acp-auth",
+        label: "Authentication",
+        status: authOk ? "pass" : "fail",
+        detail: authDetail,
+        hint: authOk
+          ? null
+          : "Export GEMINI_API_KEY on the OpenCode server host or set ANTIGRAVITY_ACP_AUTH_METHOD=oauth-personal.",
+      })
+    } else {
+      usageRes = await this.getUsage({ force: Boolean(options?.forceUsage) })
+      if (usageRes.ok) {
+        authOk = true
+        authDetail = `${authMethod} (verified via live quota handshake)`
+        checks.push({
+          id: "acp-auth",
+          label: "Authentication",
+          status: "pass",
+          detail: authDetail,
+          hint: null,
+        })
+      } else {
+        const rawErr = (usageRes.error ?? "quota probe failed").slice(0, 180)
+        const clearlyLoggedOut =
+          /not logged in|sign in|log in|login|unauthenticated|no active account|credentials/i.test(
+            rawErr,
+          )
+        authOk = false
+        authDetail = `${authMethod} (${rawErr})`
+        checks.push({
+          id: "acp-auth",
+          label: "Authentication",
+          status: clearlyLoggedOut ? "fail" : "warn",
+          detail: authDetail,
+          hint: clearlyLoggedOut
+            ? 'Run "agy login" in a terminal on the OpenCode server host (or configure GEMINI_API_KEY).'
+            : 'Run "agy usage" on the OpenCode server host to verify account connectivity.',
+        })
+      }
+    }
+
+    if (usageRes?.ok && usageRes.groups.length > 0) {
+      let lowestPct = 100
+      const summaries: string[] = []
+      for (const g of usageRes.groups) {
+        const shortGroup = /gemini/i.test(g.name)
+          ? "Gemini"
+          : /claude/i.test(g.name)
+            ? "Claude/GPT"
+            : g.name
+        const winParts: string[] = []
+        for (const b of g.buckets) {
+          if (b.remainingPercent < lowestPct) lowestPct = b.remainingPercent
+          const w =
+            b.window.toLowerCase() === "5h" || /five[- ]?hour|5[- ]?hour/i.test(b.name)
+              ? "5h"
+              : b.window.toLowerCase() === "weekly" || /week/i.test(b.name)
+                ? "Weekly"
+                : b.window
+          winParts.push(`${w} ${b.remainingPercent}%`)
+        }
+        if (winParts.length > 0) summaries.push(`${shortGroup}: ${winParts.join(", ")}`)
+      }
+      checks.push({
+        id: "quota-pools",
+        label: "Subscription Quota",
+        status: lowestPct <= 15 ? "warn" : "pass",
+        detail: summaries.join(" · ") || "Quota active",
+        hint:
+          lowestPct === 0
+            ? "An exhausted quota pool is at 0%; switch to a model in another pool until its window resets."
+            : lowestPct <= 15
+              ? "One or more quota windows are at or below 15% remaining."
+              : null,
+      })
+    }
+
+    const variantCount = this.catalog.reduce(
+      (acc, m) => acc + (m.variants.length > 0 ? m.variants.length : 1),
+      0,
+    )
+    const fallbackWhileOffline = this.catalogSource === "fallback" && !ver.ok
+    checks.push({
+      id: "model-catalog",
+      label: "Model Catalog",
+      status: fallbackWhileOffline ? "warn" : "pass",
+      detail: `${this.catalog.length} families (${variantCount} targets, source: ${this.catalogSource}, ${this.defaultContextLimit.toLocaleString("en-US")} token cap)`,
+      hint: fallbackWhileOffline
+        ? "Run /agy-reload after fixing Antigravity CLI to discover live models."
+        : null,
+    })
+
+    const relayStatus = this.mcpRelay.getStatus()
+    const sess = options?.sessionID ? this.sessions.get(options.sessionID) : undefined
+    const effectiveCodeMode = sess ? sess.codeModeEnabled : this.defaultCodeMode
+    const relayDetail = !effectiveCodeMode
+      ? "Pure ACP mode active (0 relayed host tools)"
+      : relayStatus.running
+        ? `+ Code Mode active (127.0.0.1:${relayStatus.port}${sess ? `, ${sess.contextSnapshot?.mcpDescriptors.length ?? 0} relayed tools` : ""})`
+        : "+ Code Mode configured (loopback MCP relay starts lazily on first turn)"
+    checks.push({
+      id: "mcp-relay",
+      label: "Tool Bridge",
+      status: "pass",
+      detail: relayDetail,
+      hint: null,
+    })
+
+    const now = Date.now()
+    const activeCooldowns: Array<{ bucket: string; remainingSeconds: number; reason: string }> = []
+    for (const [bucket, rec] of this.cooldownsByBucket.entries()) {
+      if (rec.until > now) {
+        activeCooldowns.push({
+          bucket,
+          remainingSeconds: Math.ceil((rec.until - now) / 1000),
+          reason: rec.reason,
+        })
+      }
+    }
+    const warmSpareReady = Boolean(this.warmSpare && !this.warmSpare.proc.isClosed)
+    const globalCooldown = activeCooldowns.find((c) => c.bucket === "global")
+    if (globalCooldown) {
+      checks.push({
+        id: "process-pool",
+        label: "Worker Pool & Cooldowns",
+        status: "fail",
+        detail: `Global circuit breaker active (${globalCooldown.remainingSeconds}s remaining)`,
+        hint: "Wait for cooldown expiry or verify account permissions via agy usage.",
+      })
+    } else if (activeCooldowns.length > 0) {
+      checks.push({
+        id: "process-pool",
+        label: "Worker Pool & Cooldowns",
+        status: "warn",
+        detail: `Pool cooldown active: ${activeCooldowns.map((c) => `${c.bucket} (${c.remainingSeconds}s)`).join(", ")} · ${this.activeProcs.size} active proc(s)`,
+        hint: "Models in unaffected quota pools remain immediately usable.",
+      })
+    } else {
+      checks.push({
+        id: "process-pool",
+        label: "Worker Pool & Cooldowns",
+        status: "pass",
+        detail: `${this.activeProcs.size} active proc(s), ${this.idleSessions.length} idle session(s), warm spare: ${warmSpareReady ? "ready" : "standby"}`,
+        hint: null,
+      })
+    }
+
+    const hasFail = checks.some((c) => c.status === "fail")
+    const hasWarn = checks.some((c) => c.status === "warn")
+    const overall: "healthy" | "degraded" | "error" = hasFail
+      ? "error"
+      : hasWarn
+        ? "degraded"
+        : "healthy"
+
+    return {
+      ok: overall !== "error",
+      overall,
+      pluginVersion: PLUGIN_VERSION,
+      platform: this.platform,
+      binary: {
+        found: ver.ok,
+        path: ver.binaryPath,
+        version: ver.version,
+        error: ver.error,
+      },
+      auth: {
+        method: authMethod,
+        ok: authOk,
+        detail: authDetail,
+      },
+      catalog: {
+        source: this.catalogSource,
+        modelCount: this.catalog.length,
+        variantCount,
+        defaultContextLimit: this.defaultContextLimit,
+      },
+      relay: {
+        running: relayStatus.running,
+        port: relayStatus.port,
+        defaultCodeMode: this.defaultCodeMode,
+      },
+      pool: {
+        activeProcesses: this.activeProcs.size,
+        idleSessions: this.idleSessions.length,
+        warmSpareReady,
+        activeCooldowns,
+      },
+      checks,
+      checkedAt,
     }
   }
 

@@ -404,8 +404,8 @@ describe("SessionBridgeManager lifecycle & cached discovery", () => {
 })
 
 describe("Model catalog & family visibility", () => {
-  test("FALLBACK_MODELS has 9 distinct families and all 23 (model, variant) targets", () => {
-    expect(FALLBACK_MODELS).toHaveLength(9)
+  test("FALLBACK_MODELS has 8 agy 1.6+ distinct families and all 23 (model, variant) targets", () => {
+    expect(FALLBACK_MODELS).toHaveLength(8)
     const families = new Set<string>()
     let totalTargets = 0
     for (const m of FALLBACK_MODELS) {
@@ -419,12 +419,58 @@ describe("Model catalog & family visibility", () => {
     expect(FALLBACK_MODELS.find((m) => m.id === "gemini-pro-orchestrator-neon")?.name).toBe(
       "Orchestrator (Neon)",
     )
-    expect(FALLBACK_MODELS.find((m) => m.id === "gemini-pro-orchestrator-g1-pro")?.name).toBe(
-      "Orchestrator (Argon)",
+    expect(FALLBACK_MODELS.find((m) => m.id === "gemini-pro-orchestrator")?.name).toBe(
+      "Orchestrator (Carbon)",
+    )
+    expect(FALLBACK_MODELS.find((m) => m.id === "gemini-helium")?.defaultAcpModelId).toBe(
+      "gemini-helium-high",
+    )
+    expect(FALLBACK_MODELS.find((m) => m.id === "gemini-4-carbon")?.defaultAcpModelId).toBe(
+      "gemini-4-carbon-medium",
     )
   })
 
-  test("buildModelCatalog strips (ACP), discovers extra suffixes and standalone models", () => {
+  test("buildModelCatalog strips (ACP), preserves agy 1.6+ per-family default variants, and discovers extra suffixes", () => {
+    const cat16 = buildModelCatalog({
+      models: {
+        currentModelId: "gemini-4-neon-high",
+        availableModels: [
+          { modelId: "gemini-4-neon-high", name: "Gemini Neon (High)" },
+          { modelId: "gemini-4-neon-xhigh", name: "Gemini Neon (XHigh)" },
+          { modelId: "gemini-4-neon-medium", name: "Gemini Neon (Medium)" },
+          { modelId: "gemini-4-neon-low", name: "Gemini Neon (Low)" },
+          { modelId: "gemini-4-carbon-medium", name: "Gemini Carbon (Medium)" },
+          { modelId: "gemini-4-carbon-high", name: "Gemini Carbon (High)" },
+          { modelId: "gemini-4-carbon-low", name: "Gemini Carbon (Low)" },
+          { modelId: "gemini-helium-high", name: "Gemini Helium (High)" },
+          { modelId: "gemini-helium-xhigh", name: "Gemini Helium (XHigh)" },
+          { modelId: "gemini-helium-medium", name: "Gemini Helium (Medium)" },
+          { modelId: "gemini-helium-low", name: "Gemini Helium (Low)" },
+          { modelId: "claude-opus-5-5-low", name: "Claude Opus 5.5 (Low)" },
+          { modelId: "claude-opus-5-5-medium", name: "Claude Opus 5.5 (Medium)" },
+          { modelId: "claude-opus-5-5-high", name: "Claude Opus 5.5 (High)" },
+        ],
+      },
+      configOptions: [
+        {
+          id: "model",
+          options: [
+            { value: "gemini-4-neon", name: "Gemini Neon" },
+            { value: "gemini-4-carbon", name: "Gemini Carbon" },
+            { value: "gemini-helium", name: "Gemini Helium" },
+            { value: "claude-opus-5-5", name: "Claude Opus 5.5" },
+          ],
+        },
+        {
+          id: "thought_level",
+          options: [{ value: "low" }, { value: "medium" }, { value: "high" }, { value: "xhigh" }],
+        },
+      ],
+    })
+    expect(cat16.find((m) => m.id === "gemini-4-neon")?.defaultAcpModelId).toBe("gemini-4-neon-high")
+    expect(cat16.find((m) => m.id === "gemini-4-carbon")?.defaultAcpModelId).toBe("gemini-4-carbon-medium")
+    expect(cat16.find((m) => m.id === "gemini-helium")?.defaultAcpModelId).toBe("gemini-helium-high")
+    expect(cat16.find((m) => m.id === "claude-opus-5-5")?.defaultAcpModelId).toBe("claude-opus-5-5-medium")
     const cat1 = buildModelCatalog({
       models: {
         availableModels: [{ modelId: "gpt-oss-120b-medium", name: "GPT-OSS 120B (Medium) (ACP)" }],

@@ -144,6 +144,7 @@ Registered server-side via OpenCode's `command.transform` API, so they work in *
 | `/agy-usage` | Query live Antigravity subscription quota (`agy usage --json`) and render remaining 5-hour & weekly limits per model group. |
 | `/agy-reset` | Dispose and reset the active `agy acp` child process for the current session. |
 | `/agy-reload` | Force live model & reasoning-effort discovery from `agy acp` and reload OpenCode providers. |
+| `/agy-doctor` | Run zero-token end-to-end health diagnostics (`agy` binary & version, auth method & login verification, quota pools, model catalog source & 1M context cap, loopback `oc` MCP relay, and worker pool/cooldown state). |
 
 #### OpenChamber Companion Extension (`extensions/openchamber-acp-status`)
 
@@ -158,7 +159,7 @@ For **OpenChamber `v2.8.0+`** users (both same-host and browser/desktop clients 
 
 #### OpenCode Desktop Popover, Programmatic Controls & RPC Routes
 
-- **OpenCode Desktop (2.6.7+ Psychoscript GUI, local & remote servers):** Exports a native Psychoscript GUI (`gui/plugin.toml` + `gui/init.ts`, served automatically over `/api/plugin/gui?include=files` to remote Desktop and Web clients). Click the **`ACP`** pill above the composer to inspect live connection state, switch Approval Modes (`Auto`, `Accept edits`, `Ask`, `Plan`), toggle `+ Code Mode` vs `Pure ACP`, view live Gemini & Claude/GPT 5-hour and weekly remaining quota bars with reset countdowns, reset the active ACP session, or reload models. Also adds `Antigravity ACP: Reset Session`, `Antigravity ACP: Reload Models`, and `Antigravity ACP: Refresh Quota` to the Desktop Command Palette.
+- **OpenCode Desktop (2.6.7+ Psychoscript GUI, local & remote servers):** Exports a native Psychoscript GUI (`gui/plugin.toml` + `gui/init.ts`, served automatically over `/api/plugin/gui?include=files` to remote Desktop and Web clients). Click the **`ACP`** pill above the composer to inspect live connection state, switch Approval Modes (`Auto`, `Accept edits`, `Ask`, `Plan`), toggle `+ Code Mode` vs `Pure ACP`, view live Gemini & Claude/GPT 5-hour and weekly remaining quota bars with reset countdowns, reset the active ACP session, or reload models. Also adds `Antigravity ACP: Reset Session`, `Antigravity ACP: Reload Models`, `Antigravity ACP: Refresh Quota`, and `Antigravity ACP: Run Health Diagnostics` to the Desktop Command Palette.
 - **OpenChamber / HTTP API:** Drive runtime state programmatically via OpenCode's plugin RPC routes (`POST /api/rpc/antigravity-acp/<method>?location[directory]=<workspace>` with `{"input": ...}`):
   - `getState` (`{ sessionID }`)
   - `setMode` (`{ sessionID, mode: "auto" | "accept-edits" | "default" | "plan" }`)
@@ -167,6 +168,7 @@ For **OpenChamber `v2.8.0+`** users (both same-host and browser/desktop clients 
   - `warmSession` (`{ sessionID? }`)
   - `reloadModels` (`{}`)
   - `getUsage` (`{ force?: boolean }`)
+  - `getDiagnostics` (`{ sessionID?: string, forceUsage?: boolean }`)
 
 ---
 

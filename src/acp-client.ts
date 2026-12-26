@@ -205,7 +205,7 @@ export interface AcpPromptResult {
 export const FALLBACK_MODELS: readonly AcpDiscoveredModel[] = [
   {
     id: "gemini-4-neon",
-    name: "Gemini 4 Neon",
+    name: "Gemini Neon",
     family: "gemini-4-neon",
     defaultAcpModelId: "gemini-4-neon-high",
     variants: [
@@ -216,19 +216,31 @@ export const FALLBACK_MODELS: readonly AcpDiscoveredModel[] = [
     ],
   },
   {
-    id: "gemini-4-argon",
-    name: "Gemini 4 Argon",
-    family: "gemini-4-argon",
-    defaultAcpModelId: "gemini-4-argon-medium",
+    id: "gemini-4-carbon",
+    name: "Gemini Carbon",
+    family: "gemini-4-carbon",
+    defaultAcpModelId: "gemini-4-carbon-medium",
     variants: [
-      { id: "low", acpModelId: "gemini-4-argon-low", thoughtLevel: "low" },
-      { id: "medium", acpModelId: "gemini-4-argon-medium", thoughtLevel: "medium" },
-      { id: "high", acpModelId: "gemini-4-argon-high", thoughtLevel: "high" },
+      { id: "low", acpModelId: "gemini-4-carbon-low", thoughtLevel: "low" },
+      { id: "medium", acpModelId: "gemini-4-carbon-medium", thoughtLevel: "medium" },
+      { id: "high", acpModelId: "gemini-4-carbon-high", thoughtLevel: "high" },
+    ],
+  },
+  {
+    id: "gemini-helium",
+    name: "Gemini Helium",
+    family: "gemini-helium",
+    defaultAcpModelId: "gemini-helium-high",
+    variants: [
+      { id: "low", acpModelId: "gemini-helium-low", thoughtLevel: "low" },
+      { id: "medium", acpModelId: "gemini-helium-medium", thoughtLevel: "medium" },
+      { id: "high", acpModelId: "gemini-helium-high", thoughtLevel: "high" },
+      { id: "xhigh", acpModelId: "gemini-helium-xhigh", thoughtLevel: "xhigh" },
     ],
   },
   {
     id: "gemini-4-hydrogen",
-    name: "Gemini 4 Hydrogen",
+    name: "Gemini Hydrogen",
     family: "gemini-4-hydrogen",
     defaultAcpModelId: "gemini-4-hydrogen-high",
     variants: [
@@ -246,22 +258,11 @@ export const FALLBACK_MODELS: readonly AcpDiscoveredModel[] = [
     variants: [],
   },
   {
-    id: "gemini-pro-orchestrator-g1-pro",
-    name: "Orchestrator (Argon)",
-    family: "gemini-pro-orchestrator-g1-pro",
-    defaultAcpModelId: "gemini-pro-orchestrator-g1-pro",
+    id: "gemini-pro-orchestrator",
+    name: "Orchestrator (Carbon)",
+    family: "gemini-pro-orchestrator",
+    defaultAcpModelId: "gemini-pro-orchestrator",
     variants: [],
-  },
-  {
-    id: "gemini-3.8-flash",
-    name: "Gemini 3.8 Flash",
-    family: "gemini-3.8-flash",
-    defaultAcpModelId: "gemini-3.8-flash-medium",
-    variants: [
-      { id: "low", acpModelId: "gemini-3.8-flash-low", thoughtLevel: "low" },
-      { id: "medium", acpModelId: "gemini-3.8-flash-medium", thoughtLevel: "medium" },
-      { id: "high", acpModelId: "gemini-3.8-flash-high", thoughtLevel: "high" },
-    ],
   },
   {
     id: "claude-opus-5-5",
@@ -285,13 +286,6 @@ export const FALLBACK_MODELS: readonly AcpDiscoveredModel[] = [
       { id: "high", acpModelId: "claude-sonnet-5-5-high", thoughtLevel: "high" },
     ],
   },
-  {
-    id: "gpt-oss-120b-medium",
-    name: "GPT-OSS 120B (Medium)",
-    family: "gpt-oss-120b-medium",
-    defaultAcpModelId: "gpt-oss-120b-medium",
-    variants: [],
-  },
 ]
 
 function cleanDisplayName(raw: string | undefined, fallback: string): string {
@@ -301,12 +295,16 @@ function cleanDisplayName(raw: string | undefined, fallback: string): string {
 export function buildModelCatalog(sessionResult: any): readonly AcpDiscoveredModel[] {
   const availableModels: Array<{ modelId: string; name?: string }> =
     sessionResult?.models?.availableModels ?? []
+  const currentModelId =
+    typeof sessionResult?.models?.currentModelId === "string"
+      ? sessionResult.models.currentModelId
+      : undefined
   const configOptions: Array<any> = sessionResult?.configOptions ?? []
   const modelOpt = configOptions.find((c) => c?.id === "model")
   const thoughtOpt = configOptions.find((c) => c?.id === "thought_level")
   const thoughtOrder: string[] = Array.isArray(thoughtOpt?.options)
     ? thoughtOpt.options.map((o: any) => String(o.value))
-    : ["low", "medium", "high", "xhigh"]
+    : ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 
   const baseList: Array<{ value: string; name: string }> = Array.isArray(modelOpt?.options)
     ? modelOpt.options.map((o: any) => ({ value: String(o.value), name: String(o.name ?? o.value) }))
@@ -345,7 +343,14 @@ export function buildModelCatalog(sessionResult: any): readonly AcpDiscoveredMod
     }
 
     const prefix = `${base.value}-`
+    let firstAdvertisedVariant: { id: string; acpModelId: string } | undefined
     for (const m of availableModels) {
+      if (m.modelId.startsWith(prefix) && !baseIds.has(m.modelId)) {
+        const suffix = m.modelId.slice(prefix.length)
+        if (suffix && !firstAdvertisedVariant) {
+          firstAdvertisedVariant = { id: suffix, acpModelId: m.modelId }
+        }
+      }
       if (!m.modelId.startsWith(prefix) || matchedAvailIds.has(m.modelId) || baseIds.has(m.modelId)) {
         continue
       }
@@ -355,9 +360,26 @@ export function buildModelCatalog(sessionResult: any): readonly AcpDiscoveredMod
       matchedAvailIds.add(m.modelId)
     }
 
+    const currentVariantMatch = currentModelId
+      ? variants.find((v) => v.acpModelId === currentModelId)
+      : undefined
+    // `agy 1.6+` places each family's recommended default variant first in
+    // `availableModels` (e.g. `gemini-4-neon-high`, `gemini-4-carbon-medium`,
+    // `gemini-helium-high`, `gemini-4-hydrogen-high`), whereas families listed
+    // in ascending `low -> medium -> high` order (`claude-*`) default to `medium`.
+    const preferredAdvertised =
+      firstAdvertisedVariant &&
+      firstAdvertisedVariant.id !== "low" &&
+      firstAdvertisedVariant.id !== "none" &&
+      firstAdvertisedVariant.id !== "minimal"
+        ? variants.find((v) => v.acpModelId === firstAdvertisedVariant.acpModelId)
+        : undefined
+
     const defaultAcpModelId = availIds.has(base.value)
       ? base.value
-      : variants.find((v) => v.id === "medium")?.acpModelId ??
+      : currentVariantMatch?.acpModelId ??
+        preferredAdvertised?.acpModelId ??
+        variants.find((v) => v.id === "medium")?.acpModelId ??
         variants.find((v) => v.id === "high")?.acpModelId ??
         variants[0]?.acpModelId ??
         base.value
@@ -1565,6 +1587,75 @@ export async function queryAgyQuotaUsage(options?: {
         rawText: "",
         error: err instanceof Error ? err.message : String(err),
         fetchedAt,
+      })
+    }
+  })
+}
+
+export interface AgyVersionProbe {
+  readonly ok: boolean
+  readonly binaryPath: string
+  readonly version: string | null
+  readonly error: string | null
+}
+
+export function parseAgyVersionOutput(raw: string): string | null {
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  const semver = /\bv?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/.exec(trimmed)
+  if (semver?.[1]) return semver[1]
+  const firstLine = trimmed.split(/\r?\n/)[0]?.trim() ?? ""
+  return firstLine ? firstLine.slice(0, 64) : null
+}
+
+export async function queryAgyVersion(options?: {
+  readonly binaryPath?: string
+  readonly timeoutMs?: number
+}): Promise<AgyVersionProbe> {
+  const binaryPath = options?.binaryPath ?? resolveAgyBinary()
+  const inv = buildWindowsSpawnInvocation(binaryPath, ["--version"])
+  return new Promise<AgyVersionProbe>((resolve) => {
+    try {
+      execFile(
+        inv.command,
+        inv.args,
+        {
+          timeout: options?.timeoutMs ?? 8_000,
+          windowsHide: true,
+          env: buildAgySpawnEnv(),
+          ...(inv.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+        },
+        (err, stdout, stderr) => {
+          const parsed = parseAgyVersionOutput(`${stdout ?? ""}\n${stderr ?? ""}`)
+          if (!err && parsed) {
+            resolve({
+              ok: true,
+              binaryPath,
+              version: parsed,
+              error: null,
+            })
+            return
+          }
+          const errno = (err as NodeJS.ErrnoException | null)?.code
+          const detail =
+            errno === "ENOENT"
+              ? `Antigravity CLI binary "${binaryPath}" was not found on PATH`
+              : (stderr && stderr.trim()) ||
+                (err instanceof Error ? err.message : err ? String(err) : "agy --version returned empty output")
+          resolve({
+            ok: false,
+            binaryPath,
+            version: parsed,
+            error: detail,
+          })
+        },
+      )
+    } catch (err) {
+      resolve({
+        ok: false,
+        binaryPath,
+        version: null,
+        error: err instanceof Error ? err.message : String(err),
       })
     }
   })

@@ -399,6 +399,7 @@ export function toOpenChamberQuotaUsageData(usage) {
 export function buildWorkStatusView({
   usage,
   sessionState = null,
+  doctorReport = null,
   rpcConfigured = false,
   sessionError = null,
   nowMs = Date.now(),
@@ -418,6 +419,7 @@ export function buildWorkStatusView({
   const controls = [{ kind: "button", id: "refresh-quota", label: "Refresh" }]
   if (rpcConfigured) {
     controls.push({ kind: "button", id: "reload-models", label: "Reload models" })
+    controls.push({ kind: "button", id: "run-doctor", label: "Doctor" })
   }
 
   if (sessionState && isPlainObject(sessionState)) {
@@ -528,6 +530,41 @@ export function buildWorkStatusView({
     }
   }
 
+  if (doctorReport && isPlainObject(doctorReport)) {
+    const overall = doctorReport.overall
+    const dot = overall === "healthy" ? "success" : overall === "degraded" ? "warning" : "error"
+    const verLabel = doctorReport.binary?.version ? `agy v${doctorReport.binary.version}` : "agy"
+    const modelLabel =
+      typeof doctorReport.catalog?.modelCount === "number"
+        ? `${doctorReport.catalog.modelCount} models`
+        : ""
+    const stateLabel =
+      overall === "healthy" ? "Healthy" : overall === "degraded" ? "Degraded" : "Error"
+    const summaryVal = [stateLabel, verLabel, modelLabel].filter(Boolean).join(" · ")
+    rows.push({
+      kind: "line",
+      id: uniqueRowId("acp-doctor"),
+      label: "Diagnostics",
+      dot,
+      value: trimTo(summaryVal, 60),
+    })
+    const checks = Array.isArray(doctorReport.checks) ? doctorReport.checks : []
+    const alertCheck =
+      checks.find((c) => c?.status === "fail") || checks.find((c) => c?.status === "warn")
+    if (alertCheck) {
+      const hintPart = alertCheck.hint ? ` (${alertCheck.hint})` : ""
+      const noteText = trimTo(`${alertCheck.label}: ${alertCheck.detail}${hintPart}`, 260)
+      if (noteText) {
+        rows.push({
+          kind: "note",
+          id: uniqueRowId("acp-doctor-alert"),
+          text: noteText,
+          tone: alertCheck.status === "fail" ? "error" : "warning",
+        })
+      }
+    }
+  }
+
   if (usage && usage.ok && Array.isArray(usage.groups)) {
     for (const group of usage.groups) {
       const gShort = shortGroupLabel(group.name)
@@ -610,6 +647,7 @@ export function createAcpExtensionController({
   let cachedUsage = null
   let cachedAt = 0
   let inflightUsage = null
+  let lastDoctorReport = null
 
   async function resolveConfig() {
     const settings = await readSettings()
@@ -731,6 +769,7 @@ export function createAcpExtensionController({
     return buildWorkStatusView({
       usage,
       sessionState: sessionOutcome.state,
+      doctorReport: lastDoctorReport,
       rpcConfigured,
       sessionError: sessionOutcome.error,
       nowMs: now(),
@@ -748,6 +787,22 @@ export function createAcpExtensionController({
     if (id === "reload-models") {
       const out = await callOpenCodeRpc(cfg, "reloadModels", {}, directory)
       return { ok: true, modelCount: out?.modelCount ?? 0 }
+    }
+
+    if (id === "run-doctor") {
+      const report = await callOpenCodeRpc(
+        cfg,
+        "getDiagnostics",
+        {
+          ...(sessionId ? { sessionID: sessionId } : {}),
+          forceUsage: true,
+        },
+        directory,
+      )
+      if (isPlainObject(report)) {
+        lastDoctorReport = report
+      }
+      return { ok: true, overall: report?.overall ?? "healthy" }
     }
 
     if (!sessionId) {

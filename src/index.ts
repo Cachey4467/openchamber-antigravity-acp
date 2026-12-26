@@ -9,7 +9,12 @@ import {
   sanitizeForNonAcpModel,
   type RawInstructionEntry,
 } from "./history-sanitizer.js"
-import { AcpRpc, type AcpQuotaUsage, type AcpSessionState } from "./rpc.js"
+import {
+  AcpRpc,
+  type AcpDiagnosticsReport,
+  type AcpQuotaUsage,
+  type AcpSessionState,
+} from "./rpc.js"
 import {
   SessionBridgeManager,
   parseDefaultAcpMode,
@@ -39,7 +44,7 @@ function buildModelEntries(
     settings: { antigravityBridgeGeneration: bridgeGeneration },
     capabilities: {
       tools: true,
-      input: ["text", "image"],
+      input: ["text", "image", "audio"],
       output: ["text"],
     },
     variants: m.variants.map((v) => ({ id: v.id })),
@@ -152,6 +157,26 @@ export function formatAcpUsageNotice(usage: AcpQuotaUsage): string {
     }
   }
   return rows.join("\n")
+}
+
+export function formatAcpDiagnosticsNotice(report: AcpDiagnosticsReport): string {
+  const overallLabel =
+    report.overall === "healthy"
+      ? "HEALTHY"
+      : report.overall === "degraded"
+        ? "DEGRADED"
+        : "ERROR"
+  const lines: string[] = [
+    `${ACP_COMMAND_NOTICE_PREFIX} Health Diagnostics (**${overallLabel}** · plugin \`v${report.pluginVersion}\` on \`${report.platform}\`)`,
+  ]
+  for (const c of report.checks) {
+    const tag = c.status === "pass" ? "PASS" : c.status === "warn" ? "WARN" : "FAIL"
+    lines.push(`- **[${tag}]** ${c.label}: ${c.detail}`)
+    if (c.hint) {
+      lines.push(`  - *Hint:* ${c.hint}`)
+    }
+  }
+  return lines.join("\n")
 }
 
 function postZeroTokenCommandNotice(
@@ -447,6 +472,13 @@ export default Plugin.define({
           const { force } = (input ?? {}) as { force?: boolean }
           return Effect.promise(() => bridge.getUsage({ force }))
         },
+        getDiagnostics: (input) => {
+          const { sessionID, forceUsage } = (input ?? {}) as {
+            sessionID?: string
+            forceUsage?: boolean
+          }
+          return Effect.promise(() => bridge.getDiagnostics({ sessionID, forceUsage }))
+        },
       })
 
       if (typeof (ctx as any).command?.transform === "function") {
@@ -546,6 +578,22 @@ export default Plugin.define({
                   ctx,
                   input.sessionID,
                   `${ACP_COMMAND_NOTICE_PREFIX} Reloaded **${models.length}** Antigravity models from \`agy acp\`.`,
+                )
+              }),
+          })
+
+          editor.add({
+            name: "agy-doctor",
+            description: "run end-to-end Antigravity ACP health diagnostics (CLI, auth, quota, catalog, relay, pool)",
+            execute: (input) =>
+              Effect.gen(function* () {
+                const report = yield* Effect.promise(() =>
+                  bridge.getDiagnostics({ sessionID: input.sessionID, forceUsage: false }),
+                )
+                yield* postZeroTokenCommandNotice(
+                  ctx,
+                  input.sessionID,
+                  formatAcpDiagnosticsNotice(report),
                 )
               }),
           })

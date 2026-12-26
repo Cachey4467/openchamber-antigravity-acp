@@ -9,7 +9,7 @@ Zero-dependency **OpenChamber `v2.8.0+`** companion extension for [`openchamber-
 3. **Zero-Iframe Work Status Section (`contributes.statusSection.source`):** Renders live **Antigravity ACP** quota progress bars right inside OpenChamber's **Work Status** drawer.
 4. **Remote OpenCode RPC & 1-Click Session Controls (Optional):** Configure your local or remote OpenCode v2 URL (and optional encrypted Basic Auth password) in **Settings -> Extensions -> Antigravity ACP** to:
    - Fetch live Antigravity quota directly from a **remote headless OpenCode server** even when `agy` is not installed on the OpenChamber UI host.
-   - Unlock live per-session connection status (`Standby` / `Starting...` / `Connected` / `Running` / `Cooldown`), 1-click **Approval Mode** switching (`Auto` / `Edits` / `Ask` / `Plan`), 1-click **Tool Bridge** toggling (`+ Code Mode` / `Pure ACP`), **Reset** session, and **Reload models** directly inside Work Status.
+   - Unlock live per-session connection status (`Standby` / `Starting...` / `Connected` / `Running` / `Cooldown`), 1-click **Approval Mode** switching (`Auto` / `Edits` / `Ask` / `Plan`), 1-click **Tool Bridge** toggling (`+ Code Mode` / `Pure ACP`), **Reset** session, **Reload models**, and 1-click **Doctor** health diagnostics directly inside Work Status.
 
 ## Installation in OpenChamber
 

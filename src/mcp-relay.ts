@@ -157,6 +157,14 @@ export class McpRelayServer {
     return this.startPromise
   }
 
+  getStatus(): { readonly running: boolean; readonly port: number } {
+    const running = this.started && this.port > 0
+    return {
+      running,
+      port: running ? this.port : 0,
+    }
+  }
+
   urlForSession(sessionID: string): string {
     if (!this.started || !this.port) {
       throw new Error("McpRelayServer has not started")

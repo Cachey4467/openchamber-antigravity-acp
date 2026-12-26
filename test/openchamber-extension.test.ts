@@ -200,8 +200,31 @@ describe("OpenChamber Companion Extension (extensions/openchamber-acp-status)", 
     })
     const rpcParsed = guestStatusViewSchema.safeParse(rpcView)
     expect(rpcParsed.success).toBe(true)
-    expect(rpcView.controls?.map((c) => c.id)).toEqual(["refresh-quota", "reload-models"])
+    expect(rpcView.controls?.map((c) => c.id)).toEqual(["refresh-quota", "reload-models", "run-doctor"])
     expect(rpcView.rows[0]?.id).toBe("acp-session")
+
+    const doctorView = buildWorkStatusView({
+      usage,
+      rpcConfigured: true,
+      nowMs,
+      doctorReport: {
+        overall: "degraded",
+        binary: { version: "1.6.4" },
+        catalog: { modelCount: 8 },
+        checks: [
+          {
+            id: "quota-pools",
+            label: "Subscription Quota",
+            status: "warn",
+            detail: "Claude/GPT: 5h 12%",
+            hint: "One or more quota windows are at or below 15% remaining.",
+          },
+        ],
+      },
+    })
+    expect(guestStatusViewSchema.safeParse(doctorView).success).toBe(true)
+    expect(doctorView.rows.find((r: any) => r.id === "acp-doctor")?.value).toContain("agy v1.6.4")
+    expect(doctorView.rows.find((r: any) => r.id === "acp-doctor-alert")?.tone).toBe("warning")
 
     // 3. Cross-platform Windows .cmd wrapping
     const winInv = buildExecInvocation("C:\\Program Files\\Antigravity\\bin\\agy.cmd", ["usage", "--json"], "win32", {
@@ -274,6 +297,27 @@ describe("OpenChamber Companion Extension (extensions/openchamber-acp-status)", 
         if (method === "reloadModels") {
           res.writeHead(200, { "Content-Type": "application/json" })
           res.end(JSON.stringify({ output: { modelCount: 11 } }))
+          return
+        }
+        if (method === "getDiagnostics") {
+          res.writeHead(200, { "Content-Type": "application/json" })
+          res.end(
+            JSON.stringify({
+              output: {
+                ok: true,
+                overall: "healthy",
+                pluginVersion: "0.8.0",
+                platform: "linux",
+                binary: { found: true, path: "/usr/local/bin/agy", version: "1.6.4", error: null },
+                auth: { method: "oauth-personal", ok: true, detail: "oauth-personal (verified)" },
+                catalog: { source: "live", modelCount: 8, variantCount: 23, defaultContextLimit: 1048576 },
+                relay: { running: true, port: 43123, defaultCodeMode: true },
+                pool: { activeProcesses: 1, idleSessions: 0, warmSpareReady: false, activeCooldowns: [] },
+                checks: [{ id: "agy-binary", label: "Antigravity CLI", status: "pass", detail: "v1.6.4", hint: null }],
+                checkedAt: Date.now(),
+              },
+            }),
+          )
           return
         }
         res.writeHead(404).end()
@@ -368,12 +412,13 @@ describe("OpenChamber Companion Extension (extensions/openchamber-acp-status)", 
       const statusJson = (await statusRes.json()) as any
       expect(guestStatusViewSchema.safeParse(statusJson).success).toBe(true)
 
-      // POST /status actions: set-mode -> plan, set-bridge -> pure, reset-session, reload-models
+      // POST /status actions: set-mode -> plan, set-bridge -> pure, reset-session, reload-models, run-doctor, refresh-quota
       for (const act of [
         { id: "set-mode", value: "plan" },
         { id: "set-bridge", value: "pure" },
         { id: "reset-session" },
         { id: "reload-models" },
+        { id: "run-doctor" },
         { id: "refresh-quota" },
       ]) {
         const actRes = await fetch(
@@ -394,8 +439,10 @@ describe("OpenChamber Companion Extension (extensions/openchamber-acp-status)", 
       expect(guestStatusViewSchema.safeParse(afterStatus).success).toBe(true)
       const approvalRow = afterStatus.rows.find((r: any) => r.id === "acp-approval")
       const bridgeRow = afterStatus.rows.find((r: any) => r.id === "acp-bridge")
+      const doctorRow = afterStatus.rows.find((r: any) => r.id === "acp-doctor")
       expect(approvalRow.content.value).toBe("plan")
       expect(bridgeRow.content.value).toBe("pure")
+      expect(doctorRow?.value).toContain("Healthy · agy v1.6.4 · 8 models")
     } finally {
       child.kill()
       mockOpenCode.close()
