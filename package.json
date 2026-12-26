@@ -1,7 +1,7 @@
 {
   "name": "openchamber-antigravity-acp",
-  "version": "0.5.1",
-  "description": "First-class Antigravity (agy acp) provider plugin for OpenCode v2 and OpenChamber: Thin ACP mode, native Psychoscript Desktop GUI with live quota bars, seamless cross-model handoff, adaptive Code Mode & OpenChamber UI/secret/resource relay, and Pure ACP opt-out.",
+  "version": "0.6.0",
+  "description": "First-class Antigravity (agy acp) provider plugin for OpenCode v2 and OpenChamber: Thin ACP mode, native Psychoscript Desktop GUI, companion OpenChamber Usage & Work Status extension, seamless cross-model handoff, and Pure ACP opt-out.",
   "author": "Cachey4467",
   "license": "MIT",
   "repository": {
@@ -31,11 +31,13 @@
   "files": [
     "src",
     "gui",
+    "extensions",
     "README.md",
     "LICENSE"
   ],
   "scripts": {
     "build": "bun run typecheck",
+    "check:extension": "bun ./node_modules/@openchamber/sdk/scripts/check-guest.ts extensions/openchamber-acp-status",
     "test": "bun test",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p gui/tsconfig.json"
   },
@@ -45,6 +47,7 @@
   },
   "devDependencies": {
     "@ai-sdk/provider": "^3.0.0",
+    "@openchamber/sdk": "2.12.0",
     "@opencode/plugin": "2.6.7",
     "@types/node": "^22.0.0",
     "effect": "4.1.0",

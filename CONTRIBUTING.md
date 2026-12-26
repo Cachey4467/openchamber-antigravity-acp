@@ -14,6 +14,7 @@
 
    ```bash
    bun run typecheck
+   bun run check:extension
    bun test
    ```
 
@@ -33,11 +34,11 @@ Pull requests must preserve these invariants:
 - **Cross-platform compatibility:** Guard POSIX-only helpers (such as `SUDO_ASKPASS` redirection) on `win32`, keep `windowsHide: true` on child spawns, and verify tests remain green across Linux, macOS, and Windows.
 - **Fail-fast on upstream quota/auth errors:** Never add automatic retry loops on `429`, `403`, `RESOURCE_EXHAUSTED`, or `PERMISSION_DENIED` responses.
 - **Zero leaked child processes:** Every spawned `AcpProcess` (including model discovery, warm spares, and auxiliary compaction workers) must remain registered with the parent-exit reaper and disposable via `disposeAll()`.
-- **Psychoscript GUI & version parity:** Keep `gui/plugin.toml` compliant with `@opencode/plugin/gui-experimental/plugin.schema.json`, keep its `version` aligned with `package.json`, and run all `Server.RpcAsync` calls inside tracked async contexts (`task.spawn` or async handlers).
+- **Psychoscript GUI & version parity:** Keep `gui/plugin.toml` compliant with `@opencode/plugin/gui-experimental/plugin.schema.json`, keep both `gui/plugin.toml` and `extensions/openchamber-acp-status/package.json` version-synced with root `package.json`, keep `extensions/openchamber-acp-status` zero-dependency ESM passing `bun run check:extension`, and run all Psychoscript `Server.RpcAsync` calls inside tracked async contexts (`task.spawn` or async handlers).
 
 ## Submitting Changes
 
 1. Fork the repository and create a topic branch (`git checkout -b fix/my-change`).
 2. Add regression tests in `test/` covering the behavior across relevant host/OS scenarios.
-3. Verify `bun run typecheck` and `bun test` both pass.
+3. Verify `bun run typecheck`, `bun run check:extension`, and `bun test` all pass.
 4. Open a pull request describing the root cause, the design choice, and how it was verified.

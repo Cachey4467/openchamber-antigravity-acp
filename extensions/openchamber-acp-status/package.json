@@ -1,0 +1,77 @@
+{
+  "name": "openchamber-acp-status",
+  "version": "0.6.0",
+  "private": true,
+  "type": "module",
+  "description": "OpenChamber companion extension for openchamber-antigravity-acp: native Antigravity Usage provider, Work Status live quota bars, provider icon, and 1-click ACP session mode/bridge controls.",
+  "openchamber": {
+    "apiVersion": 1,
+    "engines": {
+      "openchamber": ">=2.8.0"
+    },
+    "id": "antigravity-acp",
+    "name": "Antigravity ACP",
+    "icon": "icon.svg",
+    "contributes": {
+      "providerLogos": {
+        "antigravity-acp": "icon.svg"
+      },
+      "service": {
+        "entry": "service/main.js",
+        "runtime": "host",
+        "provides": [
+          "quota"
+        ],
+        "permissions": {
+          "exec": [
+            "agy"
+          ]
+        }
+      },
+      "quota": {
+        "providers": []
+      },
+      "statusSection": {
+        "source": {
+          "path": "/status",
+          "interval": 5000
+        },
+        "title": "Antigravity ACP"
+      },
+      "settings": [
+        {
+          "title": "OpenCode RPC Bridge (Optional)",
+          "fields": [
+            {
+              "id": "opencode-url",
+              "type": "text",
+              "label": "OpenCode server URL",
+              "default": "",
+              "description": "Optional OpenCode v2 URL (for example http://127.0.0.1:49375 or a remote server) to fetch remote quota and enable 1-click Approval Mode, Tool Bridge, Session Reset, and Model Reload controls in Work Status. Leave blank to query local agy usage directly."
+            },
+            {
+              "id": "opencode-username",
+              "type": "text",
+              "label": "OpenCode Basic Auth username",
+              "default": "opencode"
+            },
+            {
+              "id": "opencode-password",
+              "type": "text",
+              "label": "OpenCode Basic Auth password",
+              "secret": true,
+              "description": "Stored encrypted in OpenChamber's secret store and used only by the host service when calling OpenCode RPC."
+            },
+            {
+              "id": "agy-bin",
+              "type": "text",
+              "label": "Local agy binary path",
+              "default": "",
+              "description": "Optional path to agy executable when running local quota checks without an OpenCode RPC URL."
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

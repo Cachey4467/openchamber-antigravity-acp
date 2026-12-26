@@ -140,6 +140,17 @@ Registered server-side via OpenCode's `command.transform` API, so they work in *
 | `/agy-reset` | Dispose and reset the active `agy acp` child process for the current session. |
 | `/agy-reload` | Force live model & reasoning-effort discovery from `agy acp` and reload OpenCode providers. |
 
+#### OpenChamber Companion Extension (`extensions/openchamber-acp-status`)
+
+For **OpenChamber `v2.8.0+`** users (both same-host and browser/desktop clients connected to a **remote headless OpenCode server**), this repository includes a zero-dependency companion extension under [`extensions/openchamber-acp-status`](./extensions/openchamber-acp-status/README.md):
+
+1. Open OpenChamber **Settings -> Extensions -> Add folder** and select `extensions/openchamber-acp-status` (approve the `service` capability).
+2. **Automatic visual integration:**
+   - Adds a theme-adaptive vector brand icon (`providerLogos`) for all `antigravity-acp/*` models across the model picker, chat headers, session rows, and Usage cards.
+   - Registers a native **OpenChamber Usage Provider** (`provides: ["quota"]`) powering the header quota meter, **Settings -> Usage -> Antigravity ACP**, Desktop tray, and Mobile usage view via official `agy usage --json`.
+   - Adds a zero-iframe **Work Status** section (`statusSection.source`) displaying live **Gemini** and **Claude / GPT** 5-hour and weekly quota progress bars with reset countdowns.
+3. **Optional remote OpenCode RPC & 1-click session controls:** Enter your OpenCode v2 server URL (and optional encrypted Basic Auth password) in **Settings -> Extensions -> Antigravity ACP** to fetch quota directly from a remote OpenCode host (even without local `agy`) and unlock 1-click **Approval Mode** (`Auto` / `Edits` / `Ask` / `Plan`), **Tool Bridge** (`+ Code Mode` / `Pure ACP`), **Reset** session, and **Reload models** controls inside Work Status.
+
 #### OpenCode Desktop Popover, Programmatic Controls & RPC Routes
 
 - **OpenCode Desktop (2.6.7+ Psychoscript GUI, local & remote servers):** Exports a native Psychoscript GUI (`gui/plugin.toml` + `gui/init.ts`, served automatically over `/api/plugin/gui?include=files` to remote Desktop and Web clients). Click the **`ACP`** pill above the composer to inspect live connection state, switch Approval Modes (`Auto`, `Accept edits`, `Ask`, `Plan`), toggle `+ Code Mode` vs `Pure ACP`, view live Gemini & Claude/GPT 5-hour and weekly remaining quota bars with reset countdowns, reset the active ACP session, or reload models. Also adds `Antigravity ACP: Reset Session`, `Antigravity ACP: Reload Models`, and `Antigravity ACP: Refresh Quota` to the Desktop Command Palette.
@@ -159,6 +170,7 @@ Registered server-side via OpenCode's `command.transform` API, so they work in *
 ```bash
 bun install
 bun run typecheck
+bun run check:extension
 bun test
 ```
 
