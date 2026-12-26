@@ -66,6 +66,8 @@ export interface DiagnosticsRuntimeSnapshot {
   readonly activeProcesses: number
   readonly idleSessions: number
   readonly warmSpareReady: boolean
+  readonly auxiliaryActive?: number
+  readonly auxiliaryQueued?: number
   readonly forceUsage?: boolean
 }
 
@@ -540,13 +542,19 @@ export class CatalogAndHealthStore {
     })
 
     const activeCooldowns = this.getActiveCooldowns()
+    const auxActive = runtime.auxiliaryActive ?? 0
+    const auxQueued = runtime.auxiliaryQueued ?? 0
+    const auxSuffix =
+      auxActive > 0 || auxQueued > 0
+        ? `, ${auxActive} aux active${auxQueued > 0 ? ` (${auxQueued} queued)` : ""}`
+        : ""
     const globalCooldown = activeCooldowns.find((c) => c.bucket === "global")
     if (globalCooldown) {
       checks.push({
         id: "process-pool",
         label: "Worker Pool & Cooldowns",
         status: "fail",
-        detail: `Global circuit breaker active (${globalCooldown.remainingSeconds}s remaining)`,
+        detail: `Global circuit breaker active (${globalCooldown.remainingSeconds}s remaining)${auxSuffix}`,
         hint: "Wait for cooldown expiry or verify account permissions via agy usage.",
       })
     } else if (activeCooldowns.length > 0) {
@@ -554,7 +562,7 @@ export class CatalogAndHealthStore {
         id: "process-pool",
         label: "Worker Pool & Cooldowns",
         status: "warn",
-        detail: `Pool cooldown active: ${activeCooldowns.map((c) => `${c.bucket} (${c.remainingSeconds}s)`).join(", ")} · ${runtime.activeProcesses} active proc(s)`,
+        detail: `Pool cooldown active: ${activeCooldowns.map((c) => `${c.bucket} (${c.remainingSeconds}s)`).join(", ")} · ${runtime.activeProcesses} active proc(s)${auxSuffix}`,
         hint: "Models in unaffected quota pools remain immediately usable.",
       })
     } else {
@@ -562,7 +570,7 @@ export class CatalogAndHealthStore {
         id: "process-pool",
         label: "Worker Pool & Cooldowns",
         status: "pass",
-        detail: `${runtime.activeProcesses} active proc(s), ${runtime.idleSessions} idle session(s), warm spare: ${runtime.warmSpareReady ? "ready" : "standby"}`,
+        detail: `${runtime.activeProcesses} active proc(s), ${runtime.idleSessions} idle session(s), warm spare: ${runtime.warmSpareReady ? "ready" : "standby"}${auxSuffix}`,
         hint: null,
       })
     }
@@ -606,6 +614,8 @@ export class CatalogAndHealthStore {
         activeProcesses: runtime.activeProcesses,
         idleSessions: runtime.idleSessions,
         warmSpareReady: runtime.warmSpareReady,
+        auxiliaryActive: auxActive,
+        auxiliaryQueued: auxQueued,
         activeCooldowns,
       },
       checks,

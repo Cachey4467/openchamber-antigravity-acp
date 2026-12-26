@@ -57,6 +57,13 @@ interface AcpDiagnosticsReport {
     readonly variantCount: number
     readonly defaultContextLimit: number
   }
+  readonly pool?: {
+    readonly activeProcesses: number
+    readonly idleSessions: number
+    readonly warmSpareReady: boolean
+    readonly auxiliaryActive?: number
+    readonly auxiliaryQueued?: number
+  }
   readonly checks: readonly {
     readonly id: string
     readonly label: string
@@ -70,6 +77,7 @@ const ACP_PROVIDER_ID = "antigravity-acp"
 const ERROR_BACKOFF_MS = 10_000
 const MENU_FRESH_MS = 2_500
 const USAGE_CLIENT_TTL_MS = 30_000
+const STALE_USAGE_TTL_MS = 10 * 60_000
 
 const MODE_LABELS: Record<AcpMode, string> = {
   auto: "Auto",
@@ -166,11 +174,14 @@ export default plugin.defineWindow((ctx) => {
   const fetchStatePromises = new Map<string, Promise<void>>()
   const lastDirectory = new Map<string, string>()
   const lastRpcError = new Map<string, string>()
+  const lastComposerModelId = new Map<string, string>()
 
-  // Shared quota snapshot across sessions in this window.
+  // Shared quota & diagnostics snapshot across sessions in this window.
   let cachedUsage: AcpQuotaUsage | null = null
   let usageFetchedAt = 0
   let usageInFlight = false
+  let lastDiagnostics: AcpDiagnosticsReport | null = null
+  let doctorInFlight = false
 
   // Popover-local UI state (keyed by sessionID).
   const modeSaving = new Map<string, AcpMode | null>()
@@ -323,9 +334,18 @@ export default plugin.defineWindow((ctx) => {
     }
   }
 
+  function selectedAcpModelId(): string | undefined {
+    const model = Composer.Model()
+    return model?.providerId === ACP_PROVIDER_ID && model.modelId ? model.modelId : undefined
+  }
+
   async function fetchState(sessionID: string, directory?: string, force = false): Promise<void> {
     if (!sessionID || disposed) return
     if (directory) lastDirectory.set(sessionID, directory)
+    const activeModelID = selectedAcpModelId()
+    if (activeModelID) {
+      lastComposerModelId.set(sessionID, activeModelID)
+    }
     if (!force) {
       if (loaded.has(sessionID) || inFlight.has(sessionID)) return
       const lastFail = failedAt.get(sessionID)
@@ -336,7 +356,10 @@ export default plugin.defineWindow((ctx) => {
     inFlight.add(sessionID)
     const p: Promise<void> = (async () => {
       try {
-        const next = await rpcState("getState", { sessionID }, directory)
+        const payload: Record<string, unknown> = activeModelID
+          ? { sessionID, modelID: activeModelID }
+          : { sessionID }
+        const next = await rpcState("getState", payload, directory)
         if (disposed) return
         updateSessionState(sessionID, next, gen)
       } catch (err) {
@@ -379,6 +402,16 @@ export default plugin.defineWindow((ctx) => {
         usageFetchedAt = Date.now()
       } catch (err) {
         if (disposed) return
+        // Stale-while-revalidate: keep valid quota bars visible across transient
+        // background polling hiccups unless the user explicitly forced refresh.
+        if (
+          !force &&
+          cachedUsage &&
+          cachedUsage.ok &&
+          Date.now() - usageFetchedAt < STALE_USAGE_TTL_MS
+        ) {
+          return
+        }
         cachedUsage = {
           ok: false,
           groups: [],
@@ -671,6 +704,31 @@ export default plugin.defineWindow((ctx) => {
         reloading.set(sessionID, false)
         bump()
       }
+    }
+  }
+
+  async function handleRunDoctor(sessionID: string, directory: string) {
+    if (disposed || doctorInFlight) return
+    actionError.set(sessionID, null)
+    doctorInFlight = true
+    bump()
+    try {
+      const report = await rpcDiagnostics(sessionID, directory)
+      if (disposed) return
+      lastDiagnostics = report
+      const failing = report.checks.find((c) => c.status === "fail")
+      if (failing) {
+        Toast.Error(
+          `Antigravity ACP: ${failing.label} failed`,
+          failing.hint ? `${failing.detail} (${failing.hint})` : failing.detail,
+        )
+      }
+    } catch (err) {
+      if (disposed) return
+      actionError.set(sessionID, fmtErr(err))
+    } finally {
+      doctorInFlight = false
+      if (!disposed) bump()
     }
   }
 
@@ -1008,13 +1066,63 @@ export default plugin.defineWindow((ctx) => {
 
     children.push(renderQuotaSection(directory, now))
 
+    if (lastDiagnostics) {
+      const diagTone =
+        lastDiagnostics.overall === "healthy"
+          ? "status-success"
+          : lastDiagnostics.overall === "degraded"
+            ? "status-warning"
+            : "status-danger"
+      const diagLabel =
+        lastDiagnostics.overall === "healthy"
+          ? "Healthy"
+          : lastDiagnostics.overall === "degraded"
+            ? "Degraded"
+            : "Error"
+      const poolText =
+        typeof lastDiagnostics.pool?.activeProcesses === "number"
+          ? `${lastDiagnostics.pool.activeProcesses} proc`
+          : ""
+      const summary = [
+        diagLabel,
+        lastDiagnostics.binary.version ? `agy v${lastDiagnostics.binary.version}` : "agy",
+        `${lastDiagnostics.catalog.modelCount} models`,
+        poolText,
+      ]
+        .filter(Boolean)
+        .join(" · ")
+      children.push(
+        ui.row(
+          {
+            key: "doctor-summary",
+            gap: 7,
+            align: "center",
+            pad: 7,
+            radius: 7,
+            fill: "bg-base",
+            border: "border-weak",
+          },
+          [
+            ui.box({ key: "doc-dot", w: 6, h: 6, radius: 999, fill: diagTone, shrink: false }),
+            ui.text(`Diagnostics: ${summary}`, {
+              key: "doc-text",
+              size: 11,
+              color: "text-muted",
+              truncate: true,
+              grow: 1,
+            }),
+          ],
+        ),
+      )
+    }
+
     children.push(
       ui.col({ key: "actions", gap: 6, pt: 2 }, [
         ui.divider({ key: "actions-divider" }),
-        ui.box({ key: "actions-grid", cols: 2, gap: 5 }, [
+        ui.box({ key: "actions-grid", cols: 3, gap: 5 }, [
           ui.button({
             key: "reset-session",
-            text: "Reset session",
+            text: "Reset",
             icon: "reset",
             loading: busyReset,
             disabled: busyReset,
@@ -1029,7 +1137,7 @@ export default plugin.defineWindow((ctx) => {
           }),
           ui.button({
             key: "reload-models",
-            text: `Models (${st?.modelCount ?? 9})`,
+            text: `Models (${st?.modelCount ?? 8})`,
             icon: "refresh",
             loading: busyReload,
             disabled: busyReload,
@@ -1039,6 +1147,20 @@ export default plugin.defineWindow((ctx) => {
             onPress: () => {
               task.spawn(async () => {
                 await handleReloadModels(sessionID, directory)
+              })
+            },
+          }),
+          ui.button({
+            key: "run-doctor",
+            text: "Doctor",
+            loading: doctorInFlight,
+            disabled: doctorInFlight,
+            variant: "ghost",
+            size: "small",
+            w: "full",
+            onPress: () => {
+              task.spawn(async () => {
+                await handleRunDoctor(sessionID, directory)
               })
             },
           }),
@@ -1052,7 +1174,16 @@ export default plugin.defineWindow((ctx) => {
   function ensureSession(sessionID: string, directory?: string) {
     if (!sessionID || disposed) return
     if (directory) lastDirectory.set(sessionID, directory)
-    scheduleInitialFetch(sessionID, directory)
+    const activeModelID = selectedAcpModelId()
+    const modelSwitched =
+      Boolean(activeModelID) &&
+      loaded.has(sessionID) &&
+      lastComposerModelId.get(sessionID) !== activeModelID
+    if (modelSwitched) {
+      startFetch(sessionID, directory, true)
+    } else {
+      scheduleInitialFetch(sessionID, directory)
+    }
     warmAcpSession(sessionID, directory)
   }
 
@@ -1087,11 +1218,19 @@ export default plugin.defineWindow((ctx) => {
       if (!sessionID) return null
 
       lastDirectory.set(sessionID, directory)
-      if (!loaded.has(sessionID) && !inFlight.has(sessionID)) {
+      const currentModelId = model.modelId
+      const modelChanged =
+        Boolean(currentModelId) &&
+        loaded.has(sessionID) &&
+        lastComposerModelId.get(sessionID) !== currentModelId
+      if ((!loaded.has(sessionID) || modelChanged) && !inFlight.has(sessionID)) {
         const lastFail = failedAt.get(sessionID)
-        if (lastFail === undefined || Date.now() - lastFail >= ERROR_BACKOFF_MS) {
+        if (modelChanged || lastFail === undefined || Date.now() - lastFail >= ERROR_BACKOFF_MS) {
           task.defer(() => {
-            if (!disposed) ensureSession(sessionID, directory)
+            if (!disposed) {
+              if (modelChanged) startFetch(sessionID, directory, true)
+              else ensureSession(sessionID, directory)
+            }
           })
         }
       }
@@ -1275,6 +1414,7 @@ export default plugin.defineWindow((ctx) => {
     fetchStatePromises.clear()
     lastDirectory.clear()
     lastRpcError.clear()
+    lastComposerModelId.clear()
     modeSaving.clear()
     codeModeSaving.clear()
     resetting.clear()
@@ -1284,6 +1424,8 @@ export default plugin.defineWindow((ctx) => {
     cachedUsage = null
     usageFetchedAt = 0
     usageInFlight = false
+    lastDiagnostics = null
+    doctorInFlight = false
     lastMenuKey = ""
     lastMenuRenderAt = 0
   })

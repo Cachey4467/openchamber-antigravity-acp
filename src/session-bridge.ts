@@ -1482,13 +1482,23 @@ export class SessionBridgeManager {
     }
   }
 
-  getState(sessionID: string): SessionPublicState {
+  getActiveCooldowns(
+    now?: number,
+  ): Array<{ bucket: string; remainingSeconds: number; reason: string }> {
+    return this.healthStore.getActiveCooldowns(now)
+  }
+
+  getState(sessionID: string, modelID?: string): SessionPublicState {
     const s = this.sessions.get(sessionID)
     const relayedToolCount = s
       ? s.codeModeEnabled
         ? (s.contextSnapshot?.mcpDescriptors.length ?? s.lastRelayedToolCount ?? 0)
         : 0
       : 0
+    const normalizedModel = typeof modelID === "string" ? modelID.trim() : ""
+    const cooldown = normalizedModel
+      ? this.healthStore.cooldownForModel(normalizedModel)
+      : this.healthStore.activeCooldownForLastModel(s?.lastModelId)
     return {
       sessionID,
       mode: s?.mode ?? this.defaultMode,
@@ -1500,7 +1510,7 @@ export class SessionBridgeManager {
       modelCount: this.healthStore.getModels().length,
       relayedToolCount,
       lastError: s?.lastError ?? null,
-      cooldownUntil: this.healthStore.activeCooldownForLastModel(s?.lastModelId)?.until ?? null,
+      cooldownUntil: cooldown?.until ?? null,
     }
   }
 
@@ -1523,6 +1533,8 @@ export class SessionBridgeManager {
       activeProcesses: this.activeProcs.size,
       idleSessions: this.idleSessions.length,
       warmSpareReady: Boolean(this.warmSpare && !this.warmSpare.proc.isClosed),
+      auxiliaryActive: this.auxiliaryRunner.activeCount,
+      auxiliaryQueued: this.auxiliaryRunner.queuedCount,
       forceUsage: options?.forceUsage,
     })
   }

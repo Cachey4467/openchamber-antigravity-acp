@@ -539,9 +539,13 @@ export function buildWorkStatusView({
       typeof doctorReport.catalog?.modelCount === "number"
         ? `${doctorReport.catalog.modelCount} models`
         : ""
+    const procLabel =
+      typeof doctorReport.pool?.activeProcesses === "number"
+        ? `${doctorReport.pool.activeProcesses} proc`
+        : ""
     const stateLabel =
       overall === "healthy" ? "Healthy" : overall === "degraded" ? "Degraded" : "Error"
-    const summaryVal = [stateLabel, verLabel, modelLabel].filter(Boolean).join(" · ")
+    const summaryVal = [stateLabel, verLabel, modelLabel, procLabel].filter(Boolean).join(" · ")
     rows.push({
       kind: "line",
       id: uniqueRowId("acp-doctor"),

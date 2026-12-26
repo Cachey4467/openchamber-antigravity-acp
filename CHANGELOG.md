@@ -2,6 +2,12 @@
 
 All notable changes to `openchamber-antigravity-acp` are documented in this file.
 
+## [1.3.0] - 2026-12-27
+
+### Desktop GUI, Work Status & Observability Parity
+- **Model-Pool-Aware `getState` Cooldown Resolution (`src/rpc.ts`, `src/session-bridge.ts`, `gui/init.ts`)**: Added optional `modelID` to `getState` and wired `Composer.Model()?.modelId` + `PickerChanged` refreshes in the Psychoscript Desktop GUI so switching between Gemini and Claude/GPT models in the composer immediately updates the `ACP` pill's cooldown state, and fresh/evicted tabs accurately display active pool cooldowns before sending a prompt.
+- **In-Popover 1-Click `Doctor`, Stale-While-Revalidate Quota Bars & Catalog Count Sync (`gui/init.ts`, `extensions/openchamber-acp-status/service/acp-status.js`)**: Added a 1-click `Doctor` button with inline diagnostics summary inside the Desktop `ACP` popover (matching OpenChamber Work Status), preserved valid quota bars across transient non-forced background refresh hiccups, updated initial model count fallback to `8`, and surfaced active worker & auxiliary queue counts in `getDiagnostics` and `/agy-status`.
+
 ## [1.2.0] - 2026-12-27
 
 ### Architecture, Resource Hygiene & Diagnostics

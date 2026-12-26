@@ -111,7 +111,13 @@ function summarizeTitleFromMessages(messages: readonly any[]): string | undefine
   return undefined
 }
 
-export function formatAcpStatusNotice(state: AcpSessionState): string {
+export function formatAcpStatusNotice(
+  state: AcpSessionState,
+  activePoolCooldowns?: ReadonlyArray<{
+    readonly bucket: string
+    readonly remainingSeconds: number
+  }>,
+): string {
   const conn = state.busy
     ? "Busy"
     : state.starting
@@ -123,10 +129,14 @@ export function formatAcpStatusNotice(state: AcpSessionState): string {
   const bridgeLabel = state.codeModeEnabled
     ? `+ Code Mode (${state.relayedToolCount} relayed tools)`
     : "Pure ACP (0 relayed tools)"
+  const poolCooldownText =
+    activePoolCooldowns && activePoolCooldowns.length > 0
+      ? activePoolCooldowns.map((c) => `${c.bucket} (${c.remainingSeconds}s)`).join(", ")
+      : ""
   const cooldown =
     state.cooldownUntil && state.cooldownUntil > Date.now()
-      ? `${Math.ceil((state.cooldownUntil - Date.now()) / 1000)}s remaining`
-      : "none"
+      ? `${Math.ceil((state.cooldownUntil - Date.now()) / 1000)}s remaining${poolCooldownText ? ` [${poolCooldownText}]` : ""}`
+      : poolCooldownText || "none"
   const lines = [
     `${ACP_COMMAND_NOTICE_PREFIX} Session Status`,
     `- State: **${conn}**${state.acpSessionId ? ` (\`${state.acpSessionId}\`)` : ""}`,
@@ -437,8 +447,8 @@ export default Plugin.define({
 
       yield* ctx.rpc.register(AcpRpc, {
         getState: (input) => {
-          const { sessionID } = input as { sessionID: string }
-          return Effect.sync(() => bridge.getState(sessionID))
+          const { sessionID, modelID } = input as { sessionID: string; modelID?: string }
+          return Effect.sync(() => bridge.getState(sessionID, modelID))
         },
         setMode: (input) => {
           const { sessionID, mode } = input as {
@@ -489,7 +499,12 @@ export default Plugin.define({
             execute: (input) =>
               Effect.gen(function* () {
                 const st = bridge.getState(input.sessionID)
-                yield* postZeroTokenCommandNotice(ctx, input.sessionID, formatAcpStatusNotice(st))
+                const activePools = bridge.getActiveCooldowns()
+                yield* postZeroTokenCommandNotice(
+                  ctx,
+                  input.sessionID,
+                  formatAcpStatusNotice(st, activePools),
+                )
               }),
           })
 

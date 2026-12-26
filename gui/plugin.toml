@@ -1,7 +1,7 @@
 #:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
 id = "antigravity-acp"
 name = "Antigravity ACP"
-version = "1.2.0"
+version = "1.3.0"
 contract = "1.22"
 description = "Antigravity ACP controls: live session status, approval mode, Code Mode vs Pure ACP bridge, subscription quota bars, and model reload."
 entry = "init.ts"

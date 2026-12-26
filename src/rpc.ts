@@ -81,6 +81,8 @@ export interface AcpDiagnosticsReport {
     readonly activeProcesses: number
     readonly idleSessions: number
     readonly warmSpareReady: boolean
+    readonly auxiliaryActive: number
+    readonly auxiliaryQueued: number
     readonly activeCooldowns: readonly {
       readonly bucket: string
       readonly remainingSeconds: number
@@ -90,6 +92,16 @@ export interface AcpDiagnosticsReport {
   readonly checks: readonly AcpDiagnosticCheck[]
   readonly checkedAt: number
 }
+
+const getStateInputSchema = {
+  type: "object",
+  properties: {
+    sessionID: { type: "string" },
+    modelID: { type: "string" },
+  },
+  required: ["sessionID"],
+  additionalProperties: false,
+} as const
 
 const sessionIdSchema = {
   type: "object",
@@ -135,7 +147,7 @@ export const AcpRpc = Rpc.define({
   id: "antigravity-acp",
   methods: {
     getState: {
-      input: sessionIdSchema,
+      input: getStateInputSchema,
       output: stateSchema,
     },
     setMode: {
@@ -312,6 +324,8 @@ export const AcpRpc = Rpc.define({
               activeProcesses: { type: "number" },
               idleSessions: { type: "number" },
               warmSpareReady: { type: "boolean" },
+              auxiliaryActive: { type: "number" },
+              auxiliaryQueued: { type: "number" },
               activeCooldowns: {
                 type: "array",
                 items: {
@@ -326,7 +340,14 @@ export const AcpRpc = Rpc.define({
                 },
               },
             },
-            required: ["activeProcesses", "idleSessions", "warmSpareReady", "activeCooldowns"],
+            required: [
+              "activeProcesses",
+              "idleSessions",
+              "warmSpareReady",
+              "auxiliaryActive",
+              "auxiliaryQueued",
+              "activeCooldowns",
+            ],
             additionalProperties: false,
           },
           checks: {
