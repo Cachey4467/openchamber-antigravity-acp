@@ -3,12 +3,14 @@ import type {
   LanguageModelV3,
   LanguageModelV3CallOptions,
   LanguageModelV3FinishReason,
+  LanguageModelV3Prompt,
   LanguageModelV3StreamPart,
   LanguageModelV3Usage,
 } from "@ai-sdk/provider"
 import type { Plugin } from "@opencode/plugin/effect"
 import { Effect } from "effect"
 import {
+  AcpInactivityTimeoutError,
   AcpProcess,
   AgyNotFoundError,
   FALLBACK_MODELS,
@@ -18,6 +20,7 @@ import {
   queryAgyQuotaUsage,
   resolveAcpModelTarget,
   resolveAgyBinary,
+  resolvePromptInactivityTimeoutMs,
   type AcpContentBlock,
   type AcpDiscoveredModel,
   type AcpElicitationCreateParams,
@@ -376,6 +379,7 @@ interface ActiveTurn {
   yieldingForSteer?: boolean
   flushTimer?: ReturnType<typeof setTimeout>
   promptSettled: boolean
+  recoveredFromLock?: boolean
   abortedOnApiError?: boolean
   interrupted?: boolean
   promptResult?: AcpPromptResult
@@ -483,6 +487,54 @@ export const DEFAULT_MAIN_IDLE_TTL_MS = 30 * 60 * 1000
 export const DEFAULT_SUBAGENT_IDLE_TTL_MS = 5 * 60 * 1000
 export const DEFAULT_WARMED_IDLE_TTL_MS = 5 * 60 * 1000
 export const DEFAULT_WARM_SPARE_TTL_MS = 2 * 60 * 1000
+export const ACP_DEFAULT_CONTEXT_LIMIT = 1_048_576
+const MIN_VALID_CONTEXT_LIMIT = 32_768
+
+export function parseContextLimit(raw: unknown): number | undefined {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw >= MIN_VALID_CONTEXT_LIMIT) {
+    return Math.trunc(raw)
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim()
+    if (/^\d+$/.test(trimmed)) {
+      const parsed = Number(trimmed)
+      if (Number.isFinite(parsed) && parsed >= MIN_VALID_CONTEXT_LIMIT) {
+        return Math.trunc(parsed)
+      }
+    }
+  }
+  return undefined
+}
+
+function parseOptionalTimeoutOption(raw: unknown): number | undefined {
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    return raw <= 0 ? 0 : Math.trunc(raw)
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim()
+    if (/^\d+$/.test(trimmed)) {
+      const parsed = Number(trimmed)
+      if (Number.isFinite(parsed)) return parsed <= 0 ? 0 : Math.trunc(parsed)
+    }
+  }
+  return undefined
+}
+
+export function isRecoverableConversationLockError(message: string): boolean {
+  if (!message || API_ERROR_ABORT_PATTERN.test(message)) return false
+  if (/\b(?:aborted|cancelled|canceled|timed out)\b/i.test(message)) return false
+  return (
+    /\bconversation\b[^\n]*(?:\blocked\b|\balready in use\b|\bin use\b|\banother process\b|\bnot found\b|\bdoes not exist\b)/i.test(
+      message,
+    ) ||
+    /\bsession\b[^\n]*(?:\blocked\b|\balready in use\b|\bin use\b|\banother process\b|\bnot found\b|\bdoes not exist\b)/i.test(
+      message,
+    ) ||
+    /\bdatabase is locked\b|\bSQLITE_BUSY\b|\block file\b[^\n]*(?:\bexists\b|\bin use\b)/i.test(
+      message,
+    )
+  )
+}
 
 export type QuotaBucket = "claude-gpt" | "gemini" | "other"
 
@@ -941,6 +993,9 @@ export class SessionBridgeManager {
   private readonly platform: NodeJS.Platform
   private readonly defaultMode: AcpMode
   private readonly defaultCodeMode: boolean
+  private readonly defaultContextLimit: number
+  private readonly promptInactivityTimeoutMs: number
+  private readonly learnedModelContextLimits = new Map<string, number>()
   private cooldownsByBucket = new Map<CooldownBucket, { until: number; reason: string }>()
   private cooldownLoadPromise?: Promise<void> | null
   private disposed = false
@@ -989,6 +1044,8 @@ export class SessionBridgeManager {
       readonly subagentIdleTtlMs?: number
       readonly warmedIdleTtlMs?: number
       readonly warmSpareTtlMs?: number
+      readonly contextLimit?: number
+      readonly promptInactivityTimeoutMs?: number
     },
   ) {
     this.onStateChanged = onStateChanged
@@ -1047,6 +1104,15 @@ export class SessionBridgeManager {
     this.subagentIdleTtlMs = options?.subagentIdleTtlMs ?? DEFAULT_SUBAGENT_IDLE_TTL_MS
     this.warmedIdleTtlMs = options?.warmedIdleTtlMs ?? DEFAULT_WARMED_IDLE_TTL_MS
     this.warmSpareTtlMs = options?.warmSpareTtlMs ?? DEFAULT_WARM_SPARE_TTL_MS
+    this.defaultContextLimit =
+      parseContextLimit(options?.contextLimit) ??
+      parseContextLimit(pluginOpts?.contextLimit) ??
+      parseContextLimit(process.env.ANTIGRAVITY_ACP_CONTEXT_LIMIT) ??
+      ACP_DEFAULT_CONTEXT_LIMIT
+    this.promptInactivityTimeoutMs = resolvePromptInactivityTimeoutMs(
+      options?.promptInactivityTimeoutMs ??
+        parseOptionalTimeoutOption(pluginOpts?.promptInactivityTimeoutMs),
+    )
     if (sharedCatalog && sharedCatalog.length > 0) {
       this.catalog = sharedCatalog
     }
@@ -1878,6 +1944,7 @@ export class SessionBridgeManager {
       const proc = this.createProcFn({
         cwd: this.defaultCwd,
         dangerouslySkipPermissions: false,
+        promptInactivityTimeoutMs: this.promptInactivityTimeoutMs,
         onUpdate: (_sid, update) => {
           if (holder.owner) this.handleAcpUpdate(holder.owner, update)
         },
@@ -2122,6 +2189,143 @@ export class SessionBridgeManager {
   private untrackWarmedIdle(sessionID: string): void {
     const idx = this.warmedIdleSessions.indexOf(sessionID)
     if (idx !== -1) this.warmedIdleSessions.splice(idx, 1)
+  }
+
+  getModelContextLimit(modelID: string): number {
+    const baseId = this.resolveBaseModelId(modelID)
+    return this.learnedModelContextLimits.get(baseId) ?? this.defaultContextLimit
+  }
+
+  noteModelContextSize(modelID: string | undefined, size: number): void {
+    if (!modelID || !Number.isFinite(size) || size < MIN_VALID_CONTEXT_LIMIT) return
+    const normalized = Math.trunc(size)
+    const baseId = this.resolveBaseModelId(modelID)
+    const prev = this.learnedModelContextLimits.get(baseId)
+    if (prev === normalized) return
+    this.learnedModelContextLimits.set(baseId, normalized)
+    if (!this.disposed) {
+      this.onCatalogChanged?.()
+    }
+  }
+
+  private resolveBaseModelId(modelID: string): string {
+    const found = this.catalog.find(
+      (m) =>
+        m.id === modelID ||
+        m.defaultAcpModelId === modelID ||
+        m.variants.some((v) => v.acpModelId === modelID),
+    )
+    return found?.id ?? modelID
+  }
+
+  private async promptWithLockRecovery(
+    s: BridgeSession,
+    turn: ActiveTurn,
+    proc: AcpProcess,
+    initialSessionId: string,
+    initialBlocks: readonly AcpContentBlock[],
+    ctx: {
+      readonly modelID: string
+      readonly variant?: string
+      readonly agentHeader?: string
+      readonly promptHistory: LanguageModelV3Prompt
+    },
+  ): Promise<AcpPromptResult> {
+    try {
+      return await proc.prompt(initialSessionId, initialBlocks)
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      if (!isRecoverableConversationLockError(msg)) throw err
+      if (
+        this.disposed ||
+        turn.interrupted ||
+        turn.abortedOnApiError ||
+        s.activeTurn !== turn ||
+        proc.isClosed
+      ) {
+        throw err
+      }
+
+      const canRetryTransparently =
+        !turn.recoveredFromLock &&
+        turn.partSeq === 0 &&
+        !turn.openTextId &&
+        !turn.openReasoningId &&
+        turn.pendingMcpCalls.size === 0 &&
+        turn.activeNativeTools.size === 0 &&
+        (turn.backgroundNativeTools?.size ?? 0) === 0
+
+      await proc.closeSession(initialSessionId).catch(() => {})
+      await this.loadCheckpoints(s)
+      await this.clearCheckpoints(s)
+
+      if (!canRetryTransparently) {
+        if (s.acpSessionId === initialSessionId) {
+          s.acpSessionId = undefined
+          s.acpToolsSignature = undefined
+          s.lastModelId = undefined
+          s.lastModeApplied = undefined
+        }
+        s.pendingFreshHandoff = true
+        await this.runStorageRemove(s.sessionID)
+        throw err
+      }
+
+      turn.recoveredFromLock = true
+      let mcpServers: Array<{
+        readonly type: "http"
+        readonly name: string
+        readonly url: string
+        readonly headers?: ReadonlyArray<{ readonly name: string; readonly value: string }>
+      }> = []
+      if (s.codeModeEnabled) {
+        await this.mcpRelay.start()
+        mcpServers = [
+          {
+            type: "http" as const,
+            name: "oc",
+            url: this.mcpRelay.urlForSession(s.sessionID),
+            headers: this.mcpRelay.authHeaders(),
+          },
+        ]
+      }
+
+      const fresh = await proc.newSession({ cwd: s.cwd, mcpServers })
+      if (!fresh?.sessionId) throw err
+      const freshSid = String(fresh.sessionId)
+      s.acpSessionId = freshSid
+      s.acpToolsSignature = acpToolsSignatureFor(s)
+      s.lastModelId = undefined
+      s.lastModeApplied = undefined
+      await this.runStorageSet(s.sessionID, freshSid)
+
+      const wireMode = this.resolveWireAcpMode(s, ctx.agentHeader)
+      await proc.setMode(freshSid, wireMode).catch(() => {})
+      s.lastModeApplied = wireMode
+
+      const target = resolveAcpModelTarget(this.catalog, ctx.modelID, ctx.variant)
+      try {
+        await proc.setModel(freshSid, target.acpModelId)
+        s.lastModelId = target.acpModelId
+      } catch {
+        try {
+          await proc.setConfigOption(freshSid, "model", target.baseModelId)
+          if (target.thoughtLevel) {
+            await proc.setConfigOption(freshSid, "thought_level", target.thoughtLevel)
+          }
+          s.lastModelId = target.acpModelId
+        } catch {}
+      }
+
+      const nonSystemTurns = ctx.promptHistory.filter((m) => m.role !== "system").length
+      const retryBlocks =
+        nonSystemTurns > 1
+          ? buildTextOnlyHandoffPromptBlocks(ctx.promptHistory, { maxChars: 16_000 })
+          : initialBlocks
+
+      this.notifyChanged(s.sessionID)
+      return await proc.prompt(freshSid, retryBlocks)
+    }
   }
 
   getState(sessionID: string): SessionPublicState {
@@ -2959,6 +3163,7 @@ export class SessionBridgeManager {
         proc = this.createProcFn({
           cwd: s.cwd,
           dangerouslySkipPermissions: false,
+          promptInactivityTimeoutMs: this.promptInactivityTimeoutMs,
           onUpdate: (_sid, update) => this.handleAcpUpdate(s, update),
           onPermissionRequest: (params) => this.handlePermissionRequest(s, params),
           onElicitationCreate: (params) => this.handleElicitationCreate(s, params),
@@ -3445,8 +3650,35 @@ export class SessionBridgeManager {
         turn.promptError = error
 
         if (API_ERROR_ABORT_PATTERN.test(error.message)) {
-          this.handleTurnApiError(s, turn, proc, acpSessionId, modelID, error.message)
+          this.handleTurnApiError(
+            s,
+            turn,
+            proc,
+            s.acpSessionId ?? acpSessionId,
+            modelID,
+            error.message,
+          )
           return
+        }
+
+        if (
+          error instanceof AcpInactivityTimeoutError ||
+          (error as any)?.acpInactivityTimeout === true
+        ) {
+          // Dispose the wedged `agy acp` process while keeping `acpSessionId`
+          // and persisted storage intact so the user's next turn resumes cleanly
+          // on a fresh worker process.
+          this.intentionallyDisposed.add(proc)
+          this.activeProcs.delete(proc)
+          if (s.proc === proc) {
+            s.proc = undefined
+            s.procCwd = undefined
+            s.procUsedForTurn = undefined
+            s.lastModelId = undefined
+            s.lastModeApplied = undefined
+            s.acpToolsSignature = undefined
+          }
+          void proc.dispose().catch(() => {})
         }
 
         if (turn.flushTimer) {
@@ -3783,8 +4015,16 @@ export class SessionBridgeManager {
 
     const openCodeToolName = s.contextSnapshot?.mcpSafeToOriginal.get(mcpToolName) ?? mcpToolName
     const toolCallId = `oc_relay_${++turn.partSeq}_${Math.random().toString(36).slice(2, 8)}`
+    const resumeWatchdog =
+      typeof (s.proc as any)?.suspendInactivity === "function"
+        ? s.proc!.suspendInactivity()
+        : undefined
 
     return new Promise<McpCallToolResult>((resolve) => {
+      const resolveAndResume = (out: McpCallToolResult) => {
+        resumeWatchdog?.()
+        resolve(out)
+      }
       const entry: PendingMcpCall = {
         toolCallId,
         mcpName: mcpToolName,
@@ -3792,7 +4032,7 @@ export class SessionBridgeManager {
         args,
         emittedToOpenCode: false,
         resolved: false,
-        resolve,
+        resolve: resolveAndResume,
       }
       turn.pendingMcpCalls.set(toolCallId, entry)
 
@@ -3801,7 +4041,7 @@ export class SessionBridgeManager {
           entry.resolved = true
           entry.abortCleanup = undefined
           turn.pendingMcpCalls.delete(toolCallId)
-          resolve({
+          resolveAndResume({
             content: [{ type: "text", text: "MCP tool call aborted by ACP host." }],
             isError: true,
           })
@@ -4091,6 +4331,13 @@ export class SessionBridgeManager {
     if (kind === "usage_update") {
       if (typeof update.used === "number" && Number.isFinite(update.used) && update.used > 0) {
         s.lastContextUsed = update.used
+      }
+      if (
+        typeof update.size === "number" &&
+        Number.isFinite(update.size) &&
+        update.size >= MIN_VALID_CONTEXT_LIMIT
+      ) {
+        this.noteModelContextSize(s.lastModelId, update.size)
       }
       return
     }
@@ -4769,6 +5016,7 @@ export class SessionBridgeManager {
         const proc = this.createProcFn({
           cwd,
           dangerouslySkipPermissions: false,
+          promptInactivityTimeoutMs: this.promptInactivityTimeoutMs,
           onUpdate: (_sid, update) => {
             if (finished || !controllerRef) return
             const kind = update.sessionUpdate
@@ -5509,7 +5757,19 @@ export class SessionBridgeManager {
         bridge.notifyChanged(sessionID)
 
         const stream = bridge.createBoundStream(s, turn, options.abortSignal, () => {
-          const pending = proc.prompt(acpSessionId, promptBlocks)
+          const pending = bridge.promptWithLockRecovery(
+            s,
+            turn,
+            proc,
+            acpSessionId,
+            promptBlocks,
+            {
+              modelID,
+              variant,
+              agentHeader,
+              promptHistory: options.prompt,
+            },
+          )
           bridge.attachTurnPromptLifecycle(s, turn, proc, acpSessionId, modelID, pending, {
             preserveModelApplyError: modelApplyError,
           })

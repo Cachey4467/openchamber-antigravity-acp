@@ -17,7 +17,11 @@ import {
 } from "./session-bridge.js"
 import { noteAutoDerivedTitle, unwrapPromptTitleMessage } from "./title-translator.js"
 
-function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGeneration: string): any[] {
+function buildModelEntries(
+  models: readonly AcpDiscoveredModel[],
+  bridgeGeneration: string,
+  resolveContextLimit: (modelId: string) => number,
+): any[] {
   return models.map((m) => ({
     id: m.id,
     modelID: m.id,
@@ -44,7 +48,7 @@ function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGenerati
     status: "active",
     enabled: true,
     limit: {
-      context: 1048576,
+      context: resolveContextLimit(m.id),
       output: 65536,
     },
   }))
@@ -195,9 +199,37 @@ export default Plugin.define({
             activation: "enabled",
             package: "aisdk:antigravity-acp",
           } as any,
-          models: buildModelEntries(bridge.getModels(), bridgeGeneration) as any,
+          models: buildModelEntries(bridge.getModels(), bridgeGeneration, (id) =>
+            bridge.getModelContextLimit(id),
+          ) as any,
         })
       })
+
+      // OpenCode 2.6+ runs built-in `opencode.provider.claude-context-caps` inside
+      // `model.transform`, clamping every `family.startsWith("claude")` model to
+      // 432,000 tokens (triggering premature compaction at 216k with 50% buffer).
+      // Registering our `model.transform` after built-in plugins restores the true
+      // Antigravity 1M (or dynamically reported `usage_update.size`) context window
+      // on `antigravity-acp/*` models without altering `family`.
+      if (typeof (ctx.model as any)?.transform === "function") {
+        yield* (ctx.model as any).transform((editor: any) => {
+          const list = typeof editor?.list === "function" ? editor.list(ACP_PROVIDER_ID) : []
+          for (const item of list) {
+            const id = String(item?.modelID ?? item?.id ?? "")
+            if (!id) continue
+            const targetContext = bridge.getModelContextLimit(id)
+            const entry =
+              (typeof editor?.get === "function" ? editor.get(ACP_PROVIDER_ID, item.id) : undefined) ??
+              item
+            if (entry && entry.limit?.context !== targetContext) {
+              entry.limit = {
+                ...entry.limit,
+                context: targetContext,
+              }
+            }
+          }
+        })
+      }
 
       // Both sdk and language AISDK hooks are required when using "aisdk:antigravity-acp"
       yield* ctx.aisdk.hook(

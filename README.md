@@ -55,10 +55,13 @@ The plugin runs inside the OpenCode v2 server process (supporting both single-ma
 - **Zero-copy revert by default:** Avoids per-turn `session/fork` SQLite copy overhead by default (reverting cleanly via plain-text handoff), with opt-in native `session/fork` checkpoints via `revertCheckpoints: true` (`ANTIGRAVITY_ACP_REVERT_CHECKPOINTS=1`).
 - **Normalized Gemini & Claude token accounting:** Reconciles cumulative multi-step `session/prompt` usage with live `usage_update.used` active-window occupancy, including Anthropic/Claude exclusive uncached `inputTokens` + `cachedReadTokens` normalization.
 
-### 4. Resource Lifecycle & Fail-Fast Safety
+### 4. Resource Lifecycle, Watchdog & Fail-Fast Safety
 
-- **Tiered idle `agy acp` process reclamation:** Automatically reclaims idle child processes (default 15m main session TTL, 90s subagent TTL, 3m warmed-unused TTL, bounded global LRU cap) while preserving `acpSessionId` in storage for seamless `session/resume` on the next turn.
-- **Zero orphan processes on daemon shutdown:** Tracks all spawned ACP workers (including background model-discovery and auxiliary compaction processes) with a synchronous parent-exit process-group reaper and `windowsHide: true` on Windows.
+- **Claude 1M context cap restoration & dynamic window tracking:** Registers a post-builtin `model.transform` hook that restores Antigravity Claude models to their true `1,048,576`-token context window (preventing OpenCode 2.6+'s built-in 432k cap from triggering premature compaction at 216k) and dynamically tracks upstream `usage_update.size`.
+- **Multi-process shared conversation lock recovery:** If two processes contend for the same `agy` conversation lock (or a resumed conversation ID is missing/corrupted), automatically detaches the locked ID and migrates to a fresh unlocked session on the same warm `agy acp` process with a sanitized 16k plain-text handoff.
+- **Activity-aware prompt inactivity watchdog:** Monitors `session/prompt` for silent upstream hangs (default 5m inactivity timeout), resetting on every streamed chunk and automatically pausing while awaiting user permissions/questions/sudo cards, relayed OpenCode MCP calls, or active foreground native tools.
+- **Tiered idle `agy acp` process reclamation:** Automatically reclaims idle child processes (default 30m main session TTL, 5m subagent/warmed TTL, bounded global LRU cap) while preserving `acpSessionId` in storage for seamless `session/resume` on the next turn.
+- **Zero orphan processes & clean Windows background launch:** Tracks all spawned ACP workers with a synchronous parent-exit process-group reaper, `taskkill /T /F` tree cleanup, `windowsHide: true`, and `AGY_CLI_DISABLE_AUTO_UPDATE=true` on Windows so background CLI update probes never flash console windows.
 - **Attempt-1 quota circuit breaker:** Halts immediately on `429` / `403` / `RESOURCE_EXHAUSTED` / `PERMISSION_DENIED` without outer OpenCode retry loops and persists a 60-second bucketed cooldown.
 
 ---
@@ -122,6 +125,8 @@ Everything works with zero configuration (`defaultMode: "auto"`, `defaultBridge:
 | `titleLanguage` | `ANTIGRAVITY_ACP_TITLE_LANGUAGE` | `"Simplified Chinese"` *(when enabled)* | Target language for dynamic title translation (e.g. `"Simplified Chinese"`, `"Japanese"`, `"German"`). Setting `titleLanguage` automatically enables `titleTranslate` unless explicitly set to `false`. |
 | `titleModel` | `ANTIGRAVITY_ACP_TITLE_MODEL` | *(auto free/title agent)* | Optional explicit non-ACP `"provider/model[#variant]"` used when `titleTranslate` is enabled. |
 | `revertCheckpoints` | `ANTIGRAVITY_ACP_REVERT_CHECKPOINTS` | `false` | Set `true` (`1`) to pre-fork native `agy` checkpoints before each turn for instant native fork resume on Undo/Revert (at the cost of extra disk/fork I/O). |
+| `contextLimit` | `ANTIGRAVITY_ACP_CONTEXT_LIMIT` | `1048576` | Default context window limit advertised for `antigravity-acp/*` models (restored after OpenCode's built-in 432k Claude cap; overridden dynamically when `agy` reports `usage_update.size`). |
+| `promptInactivityTimeoutMs` | `ANTIGRAVITY_ACP_PROMPT_INACTIVITY_TIMEOUT_MS` | `300000` *(5m)* | Maximum silent LLM generation inactivity in milliseconds before aborting and recycling a wedged `agy acp` process (`0` disables; automatically paused during tool/permission waits). |
 | *(env only)* | `AGY_BIN` | *(auto-detected)* | Explicit path to the `agy` (`agy.exe`) executable. |
 | *(env only)* | `ANTIGRAVITY_ACP_AUTH_METHOD` | `"oauth-personal"` *(or `"gemini-api-key"` if `GEMINI_API_KEY` set)* | Explicit ACP authentication method: `oauth-personal`, `oauth-business`, `gemini-api-key`, or `agent-platform`. |
 

@@ -4,11 +4,13 @@ import os from "node:os"
 import path from "node:path"
 import { Effect } from "effect"
 import {
+  AcpInactivityTimeoutError,
   AcpProcess,
   buildAgySpawnEnv,
   buildWindowsSpawnInvocation,
   parseAgyUsageOutput,
   resolveAgyBinary,
+  resolvePromptInactivityTimeoutMs,
 } from "../src/acp-client.js"
 import {
   ACP_COMMAND_NOTICE_PREFIX,
@@ -23,7 +25,10 @@ import {
 } from "../src/history-sanitizer.js"
 import pluginEntry, { formatAcpStatusNotice, formatAcpUsageNotice } from "../src/index.js"
 import {
+  ACP_DEFAULT_CONTEXT_LIMIT,
   SessionBridgeManager,
+  isRecoverableConversationLockError,
+  parseContextLimit,
   parseDefaultAcpMode,
   parseDefaultCodeMode,
   resetSharedCatalogForTests,
@@ -1211,5 +1216,364 @@ describe("Universal Scenario 7: v0.5.0 Psychoscript GUI Manifest Contract & Sing
     expect(initSource).toContain('"getUsage"')
     expect(initSource).toContain('"resetSession"')
     expect(initSource).toContain('"reloadModels"')
+  })
+})
+
+describe("Universal Scenario 8: v0.7.0 Claude 1M Context Cap, Conversation Lock Recovery, Activity Watchdog & Teardown", () => {
+  afterEach(() => {
+    resetSharedCatalogForTests()
+    delete process.env.ANTIGRAVITY_ACP_CONTEXT_LIMIT
+    delete process.env.ANTIGRAVITY_ACP_PROMPT_INACTIVITY_TIMEOUT_MS
+  })
+
+  test("ctx.model.transform restores Claude 1M context cap after OpenCode 432k clamp and learns dynamic usage_update.size", async () => {
+    expect(parseContextLimit(1_048_576)).toBe(1_048_576)
+    expect(parseContextLimit("524288")).toBe(524_288)
+    expect(parseContextLimit(1024)).toBeUndefined()
+
+    const { Stream } = await import("effect")
+    let modelTransformCb: ((editor: any) => void) | undefined
+    let providerModels: any[] = []
+
+    const baseCtx = makeCtx()
+    const fullCtx = {
+      ...baseCtx,
+      provider: {
+        transform: (cb: (editor: any) => void) =>
+          Effect.sync(() => {
+            cb({
+              get: () => undefined,
+              remove: () => {},
+              add: (entry: any) => {
+                providerModels = entry.models
+              },
+            })
+          }),
+        reload: () => Effect.void,
+      },
+      model: {
+        ...baseCtx.model,
+        transform: (cb: (editor: any) => void) =>
+          Effect.sync(() => {
+            modelTransformCb = cb
+          }),
+      },
+      aisdk: { hook: () => Effect.void },
+      session: { ...baseCtx.session, hook: () => Effect.void },
+      rpc: { register: () => Effect.void },
+      command: { transform: () => Effect.void },
+      event: { subscribe: () => Stream.empty },
+    } as any
+
+    let releaseScope!: () => void
+    const scopeDone = Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* pluginEntry.effect(fullCtx)
+          yield* Effect.promise(
+            () =>
+              new Promise<void>((r) => {
+                releaseScope = r
+              }),
+          )
+        }),
+      ),
+    )
+    await waitFor(() => modelTransformCb !== undefined && typeof releaseScope === "function")
+
+    try {
+      expect(providerModels.length).toBeGreaterThan(0)
+      expect(modelTransformCb).toBeDefined()
+
+      // Simulate OpenCode 2.6.7's built-in `opencode.provider.claude-context-caps`
+      // clamping every `family.startsWith("claude")` model down to 432_000 first.
+      const simulatedModels = providerModels.map((m) => ({
+        ...m,
+        limit: {
+          ...m.limit,
+          context: String(m.family ?? "").startsWith("claude") ? 432_000 : m.limit.context,
+        },
+      }))
+      const claudeBefore = simulatedModels.filter((m) => String(m.family ?? "").startsWith("claude"))
+      expect(claudeBefore.length).toBeGreaterThan(0)
+      expect(claudeBefore.every((m) => m.limit.context === 432_000)).toBe(true)
+
+      // Run our plugin's `model.transform` afterwards
+      modelTransformCb!({
+        list: (pid: string) => (pid === ACP_PROVIDER_ID ? simulatedModels : []),
+        get: (pid: string, id: string) =>
+          pid === ACP_PROVIDER_ID ? simulatedModels.find((m) => m.id === id) : undefined,
+      })
+
+      for (const m of simulatedModels) {
+        expect(m.limit.context).toBe(ACP_DEFAULT_CONTEXT_LIMIT)
+      }
+      // Family remains untouched ("claude-...") so icons and grouping stay native
+      expect(claudeBefore.every((m) => String(m.family ?? "").startsWith("claude"))).toBe(true)
+    } finally {
+      releaseScope()
+      await scopeDone
+    }
+
+    // Dynamic usage_update.size tracking updates getModelContextLimit and fires onCatalogChanged once
+    let catalogChanges = 0
+    const bridge = new SessionBridgeManager(makeCtx(), "/tmp/acp-universal-test", undefined, {
+      onCatalogChanged: () => {
+        catalogChanges++
+      },
+      createProc: ({ onUpdate }) =>
+        ({
+          isClosed: false,
+          initialize: async () => ({}),
+          authenticate: async () => ({}),
+          newSession: async () => ({ sessionId: "acp-size-1" }),
+          setMode: async () => {},
+          setModel: async () => {},
+          setConfigOption: async () => {},
+          closeSession: async () => {},
+          notifyCancel: () => {},
+          cancel: async () => true,
+          prompt: async (sid: string) => {
+            onUpdate?.(sid, { sessionUpdate: "usage_update", used: 18_000, size: 2_097_152 })
+            return { stopReason: "end_turn" }
+          },
+          dispose: async () => {},
+        }) as any,
+    })
+
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    await readStreamParts(
+      (
+        await lm.doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "check size" }] }],
+          headers: { "x-opencode-session-id": "ses-dyn-size" },
+        } as any)
+      ).stream,
+    )
+    expect(bridge.getModelContextLimit("gemini-4-neon")).toBe(2_097_152)
+    expect(catalogChanges).toBe(1)
+    await bridge.disposeAll()
+  })
+
+  test("Multi-process shared conversation lock transparently migrates to a fresh unlocked session on the same warm proc with plain-text handoff", async () => {
+    expect(
+      isRecoverableConversationLockError(
+        "Error: conversation 8f3a-12 is already in use by another agy process",
+      ),
+    ).toBe(true)
+    expect(isRecoverableConversationLockError("SQLITE_BUSY: database is locked")).toBe(true)
+    expect(isRecoverableConversationLockError("RESOURCE_EXHAUSTED (code 429)")).toBe(false)
+    expect(isRecoverableConversationLockError("ACP request session/prompt timed out")).toBe(false)
+
+    const ctx = makeCtx()
+    ctx._store.set("antigravity-acp:session:ses-contended", "locked-conv-1")
+
+    let procCreates = 0
+    let newSessionSeq = 0
+    const closedSessions: string[] = []
+    const promptCalls: Array<{ sid: string; text: string }> = []
+
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-universal-test", undefined, {
+      createProc: ({ onUpdate }) => {
+        procCreates++
+        return {
+          isClosed: false,
+          initialize: async () => ({}),
+          authenticate: async () => ({}),
+          resumeSession: async (p: any) => ({ sessionId: p.sessionId }),
+          newSession: async () => ({ sessionId: `unlocked-conv-${++newSessionSeq}` }),
+          setMode: async () => {},
+          setModel: async () => {},
+          setConfigOption: async () => {},
+          closeSession: async (sid: string) => {
+            closedSessions.push(sid)
+          },
+          notifyCancel: () => {},
+          cancel: async () => true,
+          prompt: async (sid: string, blocks: any[]) => {
+            const text = blocks.map((b) => b.text ?? "").join("\n")
+            promptCalls.push({ sid, text })
+            if (sid === "locked-conv-1") {
+              throw new Error("Conversation locked-conv-1 is already in use by another process")
+            }
+            onUpdate?.(sid, {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "Recovered seamlessly on unlocked session!" },
+            })
+            return { stopReason: "end_turn" }
+          },
+          dispose: async () => {},
+        } as any
+      },
+    })
+
+    const lm = bridge.createLanguageModel("claude-sonnet-4-6")
+    const parts = await readStreamParts(
+      (
+        await lm.doStream({
+          prompt: [
+            { role: "user", content: [{ type: "text", text: "earlier question" }] },
+            {
+              role: "assistant",
+              content: [
+                {
+                  type: "text",
+                  text: "earlier answer",
+                  providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+                },
+              ],
+            },
+            { role: "user", content: [{ type: "text", text: "follow-up after lock contention" }] },
+          ],
+          headers: { "x-opencode-session-id": "ses-contended" },
+        } as any)
+      ).stream,
+    )
+
+    expect(procCreates).toBe(1)
+    expect(closedSessions).toContain("locked-conv-1")
+    expect(promptCalls.map((c) => c.sid)).toEqual(["locked-conv-1", "unlocked-conv-1"])
+    expect(promptCalls[1]?.text).toContain("earlier question")
+    expect(promptCalls[1]?.text).toContain("follow-up after lock contention")
+    expect(ctx._store.get("antigravity-acp:session:ses-contended")).toBe("unlocked-conv-1")
+    const textOut = parts
+      .filter((p) => p.type === "text-delta")
+      .map((p) => p.delta)
+      .join("")
+    expect(textOut).toBe("Recovered seamlessly on unlocked session!")
+    expect(parts.find((p) => p.type === "error")).toBeUndefined()
+
+    await bridge.disposeAll()
+  })
+
+  test("Activity-aware prompt watchdog pauses during active foreground native tools, aborts silent hangs, and broken-stdin dispose tears down promptly", async () => {
+    expect(resolvePromptInactivityTimeoutMs(undefined, {})).toBe(300_000)
+    expect(
+      resolvePromptInactivityTimeoutMs(undefined, {
+        ANTIGRAVITY_ACP_PROMPT_INACTIVITY_TIMEOUT_MS: "45000",
+      }),
+    ).toBe(45_000)
+    expect(resolvePromptInactivityTimeoutMs(0, {})).toBe(0)
+
+    // Windows auto-updater flash suppression default & explicit override
+    const winDefaultEnv = buildAgySpawnEnv({ PATH: "C:\\Windows" }, "win32")
+    expect(winDefaultEnv.AGY_CLI_DISABLE_AUTO_UPDATE).toBe("true")
+    const winExplicitEnv = buildAgySpawnEnv(
+      { PATH: "C:\\Windows", agy_cli_disable_auto_update: "false" },
+      "win32",
+    )
+    expect(winExplicitEnv.agy_cli_disable_auto_update).toBe("false")
+    expect(winExplicitEnv.AGY_CLI_DISABLE_AUTO_UPDATE).toBeUndefined()
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "acp-watchdog-"))
+    const fakeScript = path.join(tmpDir, "fake-watchdog-agy.mjs")
+    fs.writeFileSync(
+      fakeScript,
+      `#!/usr/bin/env node
+import readline from "node:readline"
+// Keep event loop alive even if stdin closes early (simulates hung worker after pipe break)
+const keepAlive = setInterval(() => {}, 10_000)
+process.on("SIGTERM", () => { clearInterval(keepAlive); process.exit(0) })
+const rl = readline.createInterface({ input: process.stdin })
+rl.on("line", (line) => {
+  if (!line.trim()) return
+  const msg = JSON.parse(line)
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } }) + "\\n")
+  } else if (msg.method === "authenticate") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { ok: true } }) + "\\n")
+  } else if (msg.method === "session/new") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "wd-sess-1" } }) + "\\n")
+  } else if (msg.method === "session/prompt") {
+    const text = msg.params?.prompt?.[0]?.text ?? ""
+    if (text === "long-tool") {
+      // Emit in-progress native tool call, then stay completely silent for 260ms (> 110ms watchdog!)
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: msg.params.sessionId,
+          update: { sessionUpdate: "tool_call", toolCallId: "tc-build-1", name: "run_command", status: "in_progress" }
+        }
+      }) + "\\n")
+      setTimeout(() => {
+        process.stdout.write(JSON.stringify({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: msg.params.sessionId,
+            update: { sessionUpdate: "tool_call_update", toolCallId: "tc-build-1", status: "completed" }
+          }
+        }) + "\\n")
+        process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } }) + "\\n")
+      }, 260)
+    } else if (text === "hang-forever") {
+      // Intentionally emit zero updates and never answer!
+    }
+  }
+})
+`,
+      { mode: 0o755 },
+    )
+
+    let bin = fakeScript
+    if (process.platform === "win32") {
+      const cmdWrapper = path.join(tmpDir, "fake-watchdog-agy.cmd")
+      fs.writeFileSync(cmdWrapper, `@"${process.execPath}" "${fakeScript}" %*\r\n`)
+      bin = cmdWrapper
+    }
+
+    const proc1 = new AcpProcess({
+      cwd: tmpDir,
+      binaryPath: bin,
+      promptInactivityTimeoutMs: 110,
+    })
+    try {
+      await proc1.initialize()
+      await proc1.authenticate()
+      const s = await proc1.newSession({ cwd: tmpDir })
+
+      // 1. Long silent foreground native tool (260ms > 110ms) does NOT false-timeout!
+      const okRes = await proc1.prompt(s.sessionId, [{ type: "text", text: "long-tool" }])
+      expect(okRes.stopReason).toBe("end_turn")
+
+      // 2. Genuine silent hang rejects with AcpInactivityTimeoutError!
+      let caughtErr: unknown
+      try {
+        await proc1.prompt(s.sessionId, [{ type: "text", text: "hang-forever" }])
+      } catch (err) {
+        caughtErr = err
+      }
+      expect(caughtErr).toBeInstanceOf(AcpInactivityTimeoutError)
+    } finally {
+      await proc1.dispose()
+    }
+
+    // 3. Broken-stdin teardown: simulate stdin closing while child stays alive;
+    // dispose() must STILL signal SIGTERM/taskkill immediately instead of skipping
+    // teardown because `isClosed` became true on pipe break!
+    const proc2 = new AcpProcess({ cwd: tmpDir, binaryPath: bin })
+    try {
+      await proc2.initialize()
+      ;((proc2 as any).proc.stdin as any).destroy()
+      await waitFor(() => proc2.isClosed, 1000)
+      expect((proc2 as any).terminating).toBe(false)
+      const t0 = Date.now()
+      await proc2.dispose()
+      const elapsed = Date.now() - t0
+      expect((proc2 as any).terminating).toBe(true)
+      if (process.platform === "win32") {
+        expect((proc2 as any).pendingTreeKill).toBeDefined()
+        expect(elapsed).toBeLessThan(4000)
+      } else {
+        // Immediate SIGTERM triggers the fake child's graceful exit(0) well before
+        // the 1,500ms SIGKILL fallback timer would have fired.
+        expect((proc2 as any).proc.exitCode).toBe(0)
+        expect(elapsed).toBeLessThan(1200)
+      }
+    } finally {
+      await proc2.dispose()
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+    }
   })
 })
