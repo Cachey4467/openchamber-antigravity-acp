@@ -2,6 +2,14 @@
 
 All notable changes to `openchamber-antigravity-acp` are documented in this file.
 
+## [1.9.0] - 2026-12-27
+
+### Transport Hardening, Legacy Quota Fallback & Multimodal Input Normalization
+- **Windows Binary Discovery & Batch-Shim Safety (`src/acp-client.ts`, `extensions/openchamber-acp-status/service/acp-status.js`)**: Added case-insensitive `PATH` (`Path`), `LOCALAPPDATA`, `USERPROFILE`, and `ComSpec` resolution across `resolveAgyBinary` and `resolveLocalAgyBinary`, added `agy.bat` and `%LOCALAPPDATA%\Programs\Antigravity\bin\agy.cmd` fallbacks, and rejected embedded `\r`, `\n`, or `\0` control characters before invoking `cmd.exe /d /s /c` in `buildWindowsSpawnInvocation` and `buildExecInvocation`.
+- **Quota Usage Schema Parity & `agy 1.5.x` Fallback (`src/acp-client.ts`)**: Aligned `parseAgyUsageOutput` with the companion extension to accept top-level `groups` and camelCase bucket fields (`remainingFraction`, `remainingPercent`, `resetTime`), and updated `queryAgyQuotaUsage` to automatically fall back from `agy usage --json` to plain `agy usage` TSV when `--json` fails on older CLI releases (unless the binary is missing with `ENOENT`).
+- **Async Stdin Write Failure Propagation (`src/acp-client.ts`)**: Updated `AcpProcess.write` so asynchronous `stdin.write` callback errors immediately call `failOnStdinBroken` and reject pending RPCs instead of waiting for request timeouts.
+- **RFC 2397 `URL` `data:` URI & MIME Normalization (`src/history-sanitizer.ts`)**: Added `URL` (`protocol === "data:"`) support and case-insensitive `data:...;base64,` matching in `fileDataToBase64`, and normalized uppercase or parameterized `image/*` / `audio/*` MIME types (`IMAGE/PNG; charset=utf-8` -> `image/png`) in `buildThinAcpPromptBlocks` and `buildAcpPromptBlocks`.
+
 ## [1.8.0] - 2026-12-27
 
 ### Cross-Client Parity: Companion Extension, CLI JSONC & Vertex Diagnostics

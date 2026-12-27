@@ -298,16 +298,24 @@ function formatMessageForCatchUp(msg: LanguageModelV3Prompt[number]): string {
   return `[${msg.role.toUpperCase()}]: ${chunks.join("\n")}`
 }
 
+function normalizeMediaType(mediaType: string): string {
+  return mediaType.trim().toLowerCase().split(";")[0]?.trim() ?? ""
+}
+
 export function fileDataToBase64(data: Uint8Array | string | URL): string | undefined {
   if (data instanceof Uint8Array) {
     return Buffer.from(data).toString("base64")
   }
+  if (data instanceof URL) {
+    return data.protocol === "data:" ? fileDataToBase64(data.href) : undefined
+  }
   if (typeof data === "string") {
-    // data: URIs carry inline base64 after the marker. The wrapper regex alone
-    // is not trusted: the captured payload must itself be valid non-empty
-    // base64 (no whitespace, padded length, base64 alphabet only).
-    if (data.startsWith("data:")) {
-      const match = /^data:[^,]*;base64,(.*)$/s.exec(data)
+    // data: URIs carry inline base64 after the marker (RFC 2397 is case-insensitive
+    // on both scheme and `;base64` token). The wrapper regex alone is not trusted:
+    // the captured payload must itself be valid non-empty base64 (no whitespace,
+    // padded length, base64 alphabet only).
+    if (/^data:/i.test(data)) {
+      const match = /^data:[^,]*;base64,(.*)$/is.exec(data)
       if (!match) return undefined
       const payload = match[1]
       if (!payload || payload.length === 0) return undefined
@@ -438,8 +446,9 @@ export function buildAcpPromptBlocks(
         }
       } else if (part.type === "file") {
         const b64 = fileDataToBase64(part.data)
-        if (part.mediaType.startsWith("image/") && b64) {
-          blocks.push({ type: "image", data: b64, mimeType: part.mediaType })
+        const mimeType = normalizeMediaType(part.mediaType)
+        if (mimeType.startsWith("image/") && b64) {
+          blocks.push({ type: "image", data: b64, mimeType })
         } else {
           blocks.push({
             type: "text",
@@ -468,10 +477,11 @@ function appendUserMessageBlocks(
       }
     } else if (part.type === "file") {
       const b64 = fileDataToBase64(part.data)
-      if (part.mediaType.startsWith("image/") && b64) {
-        blocks.push({ type: "image", data: b64, mimeType: part.mediaType })
-      } else if (part.mediaType.startsWith("audio/") && b64) {
-        blocks.push({ type: "audio", data: b64, mimeType: part.mediaType })
+      const mimeType = normalizeMediaType(part.mediaType)
+      if (mimeType.startsWith("image/") && b64) {
+        blocks.push({ type: "image", data: b64, mimeType })
+      } else if (mimeType.startsWith("audio/") && b64) {
+        blocks.push({ type: "audio", data: b64, mimeType })
       } else {
         blocks.push({
           type: "text",

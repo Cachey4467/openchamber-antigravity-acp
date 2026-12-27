@@ -230,8 +230,11 @@ describe("v1.8.0 Cross-Client Parity: Companion Extension URL/Model Hardening, C
         process.stdout.write = origWrite
       }
       const verJson = JSON.parse(chunks.join(""))
+      const pkg = JSON.parse(
+        fs.readFileSync(path.resolve(import.meta.dir, "../package.json"), "utf8"),
+      )
       expect(verJson.name).toBe("openchamber-antigravity-acp")
-      expect(verJson.version).toBe("1.8.0")
+      expect(verJson.version).toBe(pkg.version)
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true })
     }

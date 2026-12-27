@@ -50,13 +50,13 @@ export function resolvePromptInactivityTimeoutMs(
   return DEFAULT_PROMPT_INACTIVITY_TIMEOUT_MS
 }
 
-function isExecutableFile(filePath: string): boolean {
+function isExecutableFile(filePath: string, platform: NodeJS.Platform = process.platform): boolean {
   try {
     const stat = fs.statSync(filePath)
     if (!stat.isFile()) return false
     fs.accessSync(
       filePath,
-      process.platform === "win32" ? fs.constants.F_OK : fs.constants.X_OK,
+      platform === "win32" ? fs.constants.F_OK : fs.constants.X_OK,
     )
     return true
   } catch {
@@ -64,40 +64,66 @@ function isExecutableFile(filePath: string): boolean {
   }
 }
 
-export function resolveAgyBinary(env: NodeJS.ProcessEnv = process.env): string {
+function lookupEnvCaseInsensitive(env: NodeJS.ProcessEnv, name: string): string | undefined {
+  if (typeof env[name] === "string") return env[name]
+  const lower = name.toLowerCase()
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toLowerCase() === lower && typeof v === "string") return v
+  }
+  return undefined
+}
+
+export function resolveAgyBinary(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string {
   const override = env.AGY_BIN?.trim()
   if (override) return override
 
-  const candidates = process.platform === "win32" ? ["agy.exe", "agy.cmd", "agy"] : ["agy"]
-  const pathDirs = (env.PATH ?? "").split(path.delimiter).filter(Boolean)
+  const isWin = platform === "win32"
+  const candidates = isWin ? ["agy.exe", "agy.cmd", "agy.bat", "agy"] : ["agy"]
+  const rawPath = isWin ? (lookupEnvCaseInsensitive(env, "PATH") ?? "") : (env.PATH ?? "")
+  const pathDelimiter = isWin ? ";" : ":"
+  const pathDirs = rawPath.split(pathDelimiter).filter(Boolean)
   for (const dir of pathDirs) {
     for (const name of candidates) {
       const candidate = path.join(dir, name)
-      if (isExecutableFile(candidate)) return candidate
+      if (isExecutableFile(candidate, platform)) return candidate
     }
   }
 
-  const home = env.HOME || env.USERPROFILE || os.homedir()
-  const fallbackPaths =
-    process.platform === "win32"
-      ? [
-          ...(env.LOCALAPPDATA
-            ? [path.join(env.LOCALAPPDATA, "Programs", "Antigravity", "bin", "agy.exe")]
-            : []),
-          ...(home ? [path.join(home, ".local", "bin", "agy.exe")] : []),
-        ]
-      : [
-          ...(home
-            ? [path.join(home, ".local", "bin", "agy"), path.join(home, "bin", "agy")]
-            : []),
-          "/opt/homebrew/bin/agy",
-          "/usr/local/bin/agy",
-          "/opt/Antigravity/bin/agy",
-          "/usr/bin/agy",
-        ]
+  const home =
+    env.HOME ||
+    (isWin ? lookupEnvCaseInsensitive(env, "USERPROFILE") : env.USERPROFILE) ||
+    os.homedir()
+  const localAppData = isWin ? lookupEnvCaseInsensitive(env, "LOCALAPPDATA") : env.LOCALAPPDATA
+  const fallbackPaths = isWin
+    ? [
+        ...(localAppData
+          ? [
+              path.join(localAppData, "Programs", "Antigravity", "bin", "agy.exe"),
+              path.join(localAppData, "Programs", "Antigravity", "bin", "agy.cmd"),
+            ]
+          : []),
+        ...(home
+          ? [
+              path.join(home, ".local", "bin", "agy.exe"),
+              path.join(home, ".local", "bin", "agy.cmd"),
+            ]
+          : []),
+      ]
+    : [
+        ...(home
+          ? [path.join(home, ".local", "bin", "agy"), path.join(home, "bin", "agy")]
+          : []),
+        "/opt/homebrew/bin/agy",
+        "/usr/local/bin/agy",
+        "/opt/Antigravity/bin/agy",
+        "/usr/bin/agy",
+      ]
 
   for (const candidate of fallbackPaths) {
-    if (isExecutableFile(candidate)) return candidate
+    if (isExecutableFile(candidate, platform)) return candidate
   }
 
   return "agy"
@@ -575,8 +601,14 @@ export function buildWindowsSpawnInvocation(
   readonly windowsVerbatimArguments?: boolean
 } {
   if (platform === "win32" && /\.(?:cmd|bat)$/i.test(binary)) {
+    const allParts = [binary, ...args]
+    if (allParts.some((part) => /[\r\n\0]/.test(part))) {
+      throw new Error(
+        "Refusing to invoke Windows batch command with embedded newline or NUL character",
+      )
+    }
     const quoteCmd = (arg: string): string => `"${arg.replace(/"/g, '""')}"`
-    const comspec = env.ComSpec || env.COMSPEC || "cmd.exe"
+    const comspec = lookupEnvCaseInsensitive(env, "ComSpec") || "cmd.exe"
     const cmdLine = `"${[quoteCmd(binary), ...args.map(quoteCmd)].join(" ")}"`
     return {
       command: comspec,
@@ -1075,9 +1107,16 @@ export class AcpProcess {
     }
     try {
       let ok = true
+      let syncDone = false
       this.proc.stdin.write(`${JSON.stringify(payload)}\n`, (err) => {
-        if (err) ok = false
+        if (err) {
+          ok = false
+          if (syncDone) {
+            this.failOnStdinBroken(err instanceof Error ? err : new Error(String(err)))
+          }
+        }
       })
+      syncDone = true
       return ok
     } catch {
       return false
@@ -1492,7 +1531,11 @@ export function parseAgyUsageOutput(stdout: string, fetchedAt = Date.now()): Acp
   }
 
   const rawText = typeof parsed?.response === "string" ? parsed.response.trim() : trimmed
-  const rawGroups = parsed?.command?.data?.groups
+  const rawGroups = Array.isArray(parsed?.command?.data?.groups)
+    ? parsed.command.data.groups
+    : Array.isArray(parsed?.groups)
+      ? parsed.groups
+      : null
   if (Array.isArray(rawGroups) && rawGroups.length > 0) {
     const groups: AcpQuotaGroup[] = rawGroups
       .filter((g: any) => g && typeof g.name === "string")
@@ -1504,17 +1547,26 @@ export function parseAgyUsageOutput(stdout: string, fetchedAt = Date.now()): Acp
                 const fracRaw =
                   typeof b.remaining_fraction === "number" && Number.isFinite(b.remaining_fraction)
                     ? Math.max(0, Math.min(1, b.remaining_fraction))
-                    : 0
+                    : typeof b.remainingFraction === "number" &&
+                        Number.isFinite(b.remainingFraction)
+                      ? Math.max(0, Math.min(1, b.remainingFraction))
+                      : typeof b.remainingPercent === "number" &&
+                          Number.isFinite(b.remainingPercent)
+                        ? Math.max(0, Math.min(1, b.remainingPercent / 100))
+                        : 0
+                const resetCandidate =
+                  typeof b.reset_time === "string"
+                    ? b.reset_time
+                    : typeof b.resetTime === "string"
+                      ? b.resetTime
+                      : ""
                 return {
                   id: typeof b.id === "string" && b.id ? b.id : `bucket_${idx}`,
                   name: String(b.name),
                   window: typeof b.window === "string" && b.window ? b.window : String(b.name),
                   remainingFraction: fracRaw,
                   remainingPercent: Math.round(fracRaw * 100),
-                  resetTime:
-                    typeof b.reset_time === "string" && b.reset_time.trim()
-                      ? b.reset_time.trim()
-                      : null,
+                  resetTime: resetCandidate.trim() ? resetCandidate.trim() : null,
                   description:
                     typeof b.description === "string" && b.description.trim()
                       ? b.description.trim()
@@ -1598,48 +1650,77 @@ export async function queryAgyQuotaUsage(options?: {
 }): Promise<AcpQuotaUsage> {
   const fetchedAt = Date.now()
   const binary = options?.binaryPath ?? resolveAgyBinary()
-  const inv = buildWindowsSpawnInvocation(binary, ["usage", "--json"])
-  return new Promise<AcpQuotaUsage>((resolve) => {
-    try {
-      execFile(
-        inv.command,
-        inv.args,
-        {
-          timeout: options?.timeoutMs ?? 15_000,
-          windowsHide: true,
-          env: buildAgySpawnEnv(),
-          ...(inv.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
-        },
-        (err, stdout, stderr) => {
-          if (stdout && stdout.trim().length > 0) {
-            const parsed = parseAgyUsageOutput(stdout, fetchedAt)
-            if (parsed.ok) {
-              resolve(parsed)
-              return
-            }
-          }
-          const detail =
-            (stderr && stderr.trim()) ||
-            (err instanceof Error ? err.message : err ? String(err) : "agy usage failed")
-          resolve({
-            ok: false,
-            groups: [],
-            rawText: (stdout ?? "").trim(),
-            error: detail,
-            fetchedAt,
-          })
-        },
-      )
-    } catch (err) {
-      resolve({
-        ok: false,
-        groups: [],
-        rawText: "",
-        error: err instanceof Error ? err.message : String(err),
-        fetchedAt,
-      })
+  const timeoutMs = options?.timeoutMs ?? 15_000
+
+  const runUsageOnce = (
+    args: readonly string[],
+  ): Promise<{ readonly err: Error | null; readonly stdout: string; readonly stderr: string }> =>
+    new Promise((resolve) => {
+      try {
+        const inv = buildWindowsSpawnInvocation(binary, args)
+        execFile(
+          inv.command,
+          inv.args,
+          {
+            timeout: timeoutMs,
+            windowsHide: true,
+            env: buildAgySpawnEnv(),
+            ...(inv.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+          },
+          (err, stdout, stderr) => {
+            resolve({
+              err: err instanceof Error ? err : err ? new Error(String(err)) : null,
+              stdout: String(stdout ?? ""),
+              stderr: String(stderr ?? ""),
+            })
+          },
+        )
+      } catch (err) {
+        resolve({
+          err: err instanceof Error ? err : new Error(String(err)),
+          stdout: "",
+          stderr: "",
+        })
+      }
+    })
+
+  const first = await runUsageOnce(["usage", "--json"])
+  if (first.stdout.trim().length > 0) {
+    const parsed = parseAgyUsageOutput(first.stdout, fetchedAt)
+    if (parsed.ok) return parsed
+  }
+
+  // Older agy CLI releases (e.g. 1.5.x) may not support `--json`; fall back to
+  // plain `agy usage` TSV unless the binary itself is missing (`ENOENT`).
+  const firstErrno = (first.err as NodeJS.ErrnoException | null)?.code
+  if (firstErrno !== "ENOENT") {
+    const second = await runUsageOnce(["usage"])
+    if (second.stdout.trim().length > 0) {
+      const parsed = parseAgyUsageOutput(second.stdout, fetchedAt)
+      if (parsed.ok) return parsed
     }
-  })
+    const detail =
+      second.stderr.trim() ||
+      first.stderr.trim() ||
+      (second.err?.message ?? first.err?.message) ||
+      "agy usage failed"
+    return {
+      ok: false,
+      groups: [],
+      rawText: (second.stdout || first.stdout).trim(),
+      error: detail,
+      fetchedAt,
+    }
+  }
+
+  const detail = first.stderr.trim() || first.err?.message || "agy usage failed"
+  return {
+    ok: false,
+    groups: [],
+    rawText: first.stdout.trim(),
+    error: detail,
+    fetchedAt,
+  }
 }
 
 export interface AgyVersionProbe {

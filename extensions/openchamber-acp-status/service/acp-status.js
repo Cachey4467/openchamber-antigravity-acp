@@ -237,27 +237,39 @@ function isExecutable(filePath, platform = process.platform) {
   }
 }
 
+function lookupEnvCaseInsensitive(env, name) {
+  if (!env || typeof env !== "object") return undefined
+  if (typeof env[name] === "string") return env[name]
+  const lower = name.toLowerCase()
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toLowerCase() === lower && typeof v === "string") return v
+  }
+  return undefined
+}
+
 export function resolveLocalAgyBinary(customBin = "", env = process.env, platform = process.platform) {
   const explicit = String(customBin || env.AGY_BIN || "").trim()
   if (explicit) return explicit
 
-  const home = os.homedir()
-  const names = platform === "win32" ? ["agy.cmd", "agy.exe", "agy.bat", "agy"] : ["agy"]
-  const pathDirs = String(env.PATH ?? "")
-    .split(path.delimiter)
+  const isWin = platform === "win32"
+  const home = env.HOME || (isWin ? lookupEnvCaseInsensitive(env, "USERPROFILE") : env.USERPROFILE) || os.homedir()
+  const names = isWin ? ["agy.cmd", "agy.exe", "agy.bat", "agy"] : ["agy"]
+  const rawPath = isWin ? String(lookupEnvCaseInsensitive(env, "PATH") ?? "") : String(env.PATH ?? "")
+  const pathDirs = rawPath
+    .split(isWin ? ";" : ":")
     .filter(Boolean)
-  const extraDirs =
-    platform === "win32"
-      ? [
-          env.LOCALAPPDATA ? path.join(env.LOCALAPPDATA, "Programs", "Antigravity", "bin") : "",
-          path.join(home, ".local", "bin"),
-        ].filter(Boolean)
-      : [
-          path.join(home, ".local", "bin"),
-          "/opt/homebrew/bin",
-          "/usr/local/bin",
-          "/usr/bin",
-        ]
+  const localAppData = isWin ? lookupEnvCaseInsensitive(env, "LOCALAPPDATA") : env.LOCALAPPDATA
+  const extraDirs = isWin
+    ? [
+        localAppData ? path.join(localAppData, "Programs", "Antigravity", "bin") : "",
+        path.join(home, ".local", "bin"),
+      ].filter(Boolean)
+    : [
+        path.join(home, ".local", "bin"),
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/usr/bin",
+      ]
 
   for (const dir of [...pathDirs, ...extraDirs]) {
     for (const name of names) {
@@ -265,12 +277,18 @@ export function resolveLocalAgyBinary(customBin = "", env = process.env, platfor
       if (isExecutable(candidate, platform)) return candidate
     }
   }
-  return platform === "win32" ? "agy.cmd" : "agy"
+  return isWin ? "agy.cmd" : "agy"
 }
 
 export function buildExecInvocation(binaryPath, args, platform = process.platform, env = process.env) {
   if (platform === "win32" && /\.(cmd|bat)$/i.test(binaryPath)) {
-    const comSpec = env.ComSpec || env.COMSPEC || "cmd.exe"
+    const allParts = [String(binaryPath), ...args.map((a) => String(a))]
+    if (allParts.some((part) => /[\r\n\0]/.test(part))) {
+      throw new Error(
+        "Refusing to invoke Windows batch command with embedded newline or NUL character",
+      )
+    }
+    const comSpec = lookupEnvCaseInsensitive(env, "ComSpec") || "cmd.exe"
     const quotePart = (s) => `"${String(s).replace(/"/g, '""')}"`
     const cmdLine = `${quotePart(binaryPath)} ${args.map(quotePart).join(" ")}`
     return {
@@ -290,24 +308,32 @@ export async function runLocalAgyUsage({ customBin = "", env = process.env, time
   const binary = resolveLocalAgyBinary(customBin, env)
   const runOnce = (args) =>
     new Promise((resolve) => {
-      const inv = buildExecInvocation(binary, args, process.platform, env)
-      execFile(
-        inv.file,
-        inv.args,
-        {
-          ...inv.options,
-          env,
-          timeout: timeoutMs,
-          maxBuffer: 2 * 1024 * 1024,
-        },
-        (err, stdout, stderr) => {
-          resolve({
-            err,
-            stdout: String(stdout ?? ""),
-            stderr: String(stderr ?? ""),
-          })
-        },
-      )
+      try {
+        const inv = buildExecInvocation(binary, args, process.platform, env)
+        execFile(
+          inv.file,
+          inv.args,
+          {
+            ...inv.options,
+            env,
+            timeout: timeoutMs,
+            maxBuffer: 2 * 1024 * 1024,
+          },
+          (err, stdout, stderr) => {
+            resolve({
+              err,
+              stdout: String(stdout ?? ""),
+              stderr: String(stderr ?? ""),
+            })
+          },
+        )
+      } catch (err) {
+        resolve({
+          err: err instanceof Error ? err : new Error(String(err)),
+          stdout: "",
+          stderr: "",
+        })
+      }
     })
 
   const first = await runOnce(["usage", "--json"])
@@ -316,10 +342,13 @@ export async function runLocalAgyUsage({ customBin = "", env = process.env, time
     if (parsed.ok) return parsed
   }
 
-  const second = await runOnce(["usage"])
-  if (second.stdout.trim()) {
-    const parsed = parseAgyUsageOutput(second.stdout)
-    if (parsed.ok) return parsed
+  let second = { err: null, stdout: "", stderr: "" }
+  if (!first.err || first.err.code !== "ENOENT") {
+    second = await runOnce(["usage"])
+    if (second.stdout.trim()) {
+      const parsed = parseAgyUsageOutput(second.stdout)
+      if (parsed.ok) return parsed
+    }
   }
 
   const errMsg =
