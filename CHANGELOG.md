@@ -2,6 +2,13 @@
 
 All notable changes to `openchamber-antigravity-acp` are documented in this file.
 
+## [1.11.0] - 2026-12-27
+
+### CLI Symlink & Flag Hardening, Desktop Reconnect Sync & Slash-Command Polish
+- **CLI `npx`/`bunx` Symlink Execution, Boolean Flag Parsing & Legacy Usage Fallback (`bin/openchamber-antigravity-acp.mjs`)**: Fixed direct-invocation detection via `isDirectCliInvocation` (`fs.realpathSync`) so invoking `openchamber-antigravity-acp` through `npx`, `bunx`, `npm link`, or `node_modules/.bin` symlinks no longer exits silently with zero output; prevented boolean flags (`--json`, `--dry-run`, `--local`, `--allow-strip-comments`, `--help`, `--version`) from swallowing following subcommands (`--json doctor`, `--dry-run setup`); enforced `http:`/`https:` scheme validation in `resolveLiveOpenCodeTarget`; aligned `runCliDoctor` with automatic `agy usage --json -> agy usage` TSV fallback for older `agy 1.5.x` builds.
+- **Desktop GUI Reconnect Cache Reset & Draft `WarmSpare` Pre-Warming (`gui/init.ts`)**: Cleared stale `loaded`, `failedAt`, `warmedSessions`, `warmedDraftDirs`, and `lastRpcError` caches on `Server.Connected(true)` and forced an immediate `getState` refresh so OpenCode daemon restarts never leave stale pre-restart pill states; triggered `warmSession({ sessionID: "" })` when selecting Antigravity ACP in a draft composer tab so `AcpWorkerPool`'s `WarmSpare` pre-warms before the first prompt.
+- **Slash-Command Escaping & `/agy-doctor force` (`src/index.ts`)**: Added optional `force` / `--fresh` argument handling to `/agy-doctor` to bypass cached quota lookups on demand, and escaped `|` and newline characters inside `formatAcpUsageNotice` Markdown table cells.
+
 ## [1.10.0] - 2026-12-27
 
 ### Sudo Askpass Shim, MCP Relay JSON-RPC & Title Translator Hardening

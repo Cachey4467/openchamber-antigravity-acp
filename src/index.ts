@@ -151,6 +151,10 @@ export function formatAcpStatusNotice(
   return lines.join("\n")
 }
 
+function escapeMarkdownTableCell(raw: string): string {
+  return raw.replace(/[\r\n]+/g, " ").replace(/\|/g, "\\|").trim()
+}
+
 export function formatAcpUsageNotice(usage: AcpQuotaUsage): string {
   if (!usage.ok || usage.groups.length === 0) {
     return `${ACP_COMMAND_NOTICE_PREFIX} Quota lookup failed: ${usage.error ?? "no quota data returned"}`
@@ -163,7 +167,10 @@ export function formatAcpUsageNotice(usage: AcpQuotaUsage): string {
   ]
   for (const g of usage.groups) {
     for (const b of g.buckets) {
-      rows.push(`| ${g.name} | ${b.name} | **${b.remainingPercent}%** | ${b.resetTime ?? "-"} |`)
+      const groupCell = escapeMarkdownTableCell(g.name)
+      const bucketCell = escapeMarkdownTableCell(b.name)
+      const resetCell = b.resetTime ? escapeMarkdownTableCell(b.resetTime) : "-"
+      rows.push(`| ${groupCell} | ${bucketCell} | **${b.remainingPercent}%** | ${resetCell} |`)
     }
   }
   return rows.join("\n")
@@ -599,11 +606,19 @@ export default Plugin.define({
 
           editor.add({
             name: "agy-doctor",
-            description: "run end-to-end Antigravity ACP health diagnostics (CLI, auth, quota, catalog, relay, pool)",
+            description: "run end-to-end Antigravity ACP health diagnostics [force] (CLI, auth, quota, catalog, relay, pool)",
             execute: (input) =>
               Effect.gen(function* () {
+                const arg = String(input.prompt?.text ?? "").trim().toLowerCase()
+                const forceUsage =
+                  arg === "force" ||
+                  arg === "--force" ||
+                  arg === "fresh" ||
+                  arg === "--fresh" ||
+                  arg === "-f" ||
+                  arg === "refresh"
                 const report = yield* Effect.promise(() =>
-                  bridge.getDiagnostics({ sessionID: input.sessionID, forceUsage: false }),
+                  bridge.getDiagnostics({ sessionID: input.sessionID, forceUsage }),
                 )
                 yield* postZeroTokenCommandNotice(
                   ctx,

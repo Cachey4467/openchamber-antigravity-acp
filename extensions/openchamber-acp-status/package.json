@@ -1,6 +1,6 @@
 {
   "name": "openchamber-acp-status",
-  "version": "1.10.0",
+  "version": "1.11.0",
   "private": true,
   "type": "module",
   "description": "OpenChamber companion extension for openchamber-antigravity-acp: native Antigravity Usage provider, Work Status live quota bars, provider icon, and 1-click ACP session mode/bridge controls.",

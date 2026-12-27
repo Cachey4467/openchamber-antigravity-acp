@@ -167,6 +167,7 @@ export default plugin.defineWindow((ctx) => {
   const inFlight = new Set<string>()
   const failedAt = new Map<string, number>()
   const warmedSessions = new Set<string>()
+  const warmedDraftDirs = new Set<string>()
   const startingPollTimers = new Map<string, ReturnType<typeof setTimeout>>()
   const startingPollAttempts = new Map<string, number>()
   const requestGen = new Map<string, number>()
@@ -1215,12 +1216,30 @@ export default plugin.defineWindow((ctx) => {
     }
   }
 
+  function warmDraftSpare(directory?: string) {
+    if (disposed) return
+    const key = directory || ""
+    if (warmedDraftDirs.has(key)) return
+    warmedDraftDirs.add(key)
+    task.spawn(async () => {
+      try {
+        if (disposed) return
+        await rpcState("warmSession", { sessionID: "" }, directory)
+      } catch {
+        warmedDraftDirs.delete(key)
+      }
+    })
+  }
+
   function ensureForComposer() {
     if (disposed) return
     if (Composer.Model()?.providerId !== ACP_PROVIDER_ID) return
     const routed = Sessions.Routed()
-    if (!routed) return
-    const dir = Composer.Directory() || routed.directory
+    const dir = Composer.Directory() || routed?.directory
+    if (!routed) {
+      warmDraftSpare(dir)
+      return
+    }
     ensureSession(routed.id, dir)
   }
 
@@ -1411,9 +1430,20 @@ export default plugin.defineWindow((ctx) => {
   })
   Server.Connected.Connect((up: boolean) => {
     if (up) {
+      // Server reconnected (e.g. daemon restart): drop cached session/warm flags
+      // so the pill immediately fetches fresh server-side state instead of staying
+      // stuck on stale pre-restart status or errors.
+      loaded.clear()
+      failedAt.clear()
+      warmedSessions.clear()
+      warmedDraftDirs.clear()
+      lastRpcError.clear()
       ensureForComposer()
       const routed = Sessions.Routed()
-      if (routed) attachSession(routed)
+      if (routed && Composer.Model()?.providerId === ACP_PROVIDER_ID) {
+        const dir = Composer.Directory() || routed.directory
+        startFetch(routed.id, dir, true)
+      }
     }
   })
   attachSession(Sessions.Routed())
@@ -1429,6 +1459,7 @@ export default plugin.defineWindow((ctx) => {
     inFlight.clear()
     failedAt.clear()
     warmedSessions.clear()
+    warmedDraftDirs.clear()
     requestGen.clear()
     appliedGen.clear()
     fetchStatePromises.clear()

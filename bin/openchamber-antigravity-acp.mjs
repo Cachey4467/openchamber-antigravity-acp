@@ -498,6 +498,12 @@ export function resolveLiveOpenCodeTarget({
         invalidUrl: rawExplicitUrl.replace(/\/\/[^/@]+@/, "//"),
       }
     }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return {
+        explicit: true,
+        invalidUrl: rawExplicitUrl.replace(/\/\/[^/@]+@/, "//"),
+      }
+    }
     const urlUser = parsed.username ? decodeURIComponent(parsed.username) : ""
     const urlPass = parsed.password ? decodeURIComponent(parsed.password) : ""
     parsed.username = ""
@@ -714,8 +720,18 @@ export async function runCliDoctor({
           : null,
     })
   } else {
-    const usageOut = await execProbe(resolvedAgy, ["usage", "--json"], env, 15_000)
-    const parsedUsage = parseAgyUsageOutput(usageOut.stdout)
+    let usageOut = await execProbe(resolvedAgy, ["usage", "--json"], env, 15_000)
+    let parsedUsage = parseAgyUsageOutput(usageOut.stdout)
+    if (!parsedUsage.ok && usageOut.err?.code !== "ENOENT") {
+      const tsvOut = await execProbe(resolvedAgy, ["usage"], env, 15_000)
+      const parsedTsv = parseAgyUsageOutput(tsvOut.stdout)
+      if (parsedTsv.ok) {
+        usageOut = tsvOut
+        parsedUsage = parsedTsv
+      } else if (tsvOut.stderr.trim() && !usageOut.stderr.trim()) {
+        usageOut = tsvOut
+      }
+    }
     if (parsedUsage.ok) {
       let lowest = 100
       const summaries = []
@@ -860,11 +876,37 @@ export async function runCliDoctor({
   }
 }
 
-function parseFlags(argv) {
+const BOOLEAN_FLAGS = new Set([
+  "json",
+  "dry-run",
+  "local",
+  "allow-strip-comments",
+  "help",
+  "version",
+])
+
+export function parseFlags(argv) {
   const positional = []
   const flags = {}
+  let endOfFlags = false
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
+    if (endOfFlags) {
+      positional.push(arg)
+      continue
+    }
+    if (arg === "--") {
+      endOfFlags = true
+      continue
+    }
+    if (arg === "-v") {
+      flags.version = true
+      continue
+    }
+    if (arg === "-h") {
+      flags.help = true
+      continue
+    }
     if (!arg.startsWith("--")) {
       positional.push(arg)
       continue
@@ -875,8 +917,12 @@ function parseFlags(argv) {
       continue
     }
     const key = arg.slice(2)
+    if (BOOLEAN_FLAGS.has(key)) {
+      flags[key] = true
+      continue
+    }
     const next = argv[i + 1]
-    if (next !== undefined && !next.startsWith("--")) {
+    if (next !== undefined && !next.startsWith("-")) {
       flags[key] = next
       i++
     } else {
@@ -884,6 +930,15 @@ function parseFlags(argv) {
     }
   }
   return { positional, flags }
+}
+
+export function isDirectCliInvocation(argv1 = process.argv[1], selfPath = __filename) {
+  if (!argv1) return false
+  try {
+    return fs.realpathSync(argv1) === fs.realpathSync(selfPath)
+  } catch {
+    return path.resolve(argv1) === path.resolve(selfPath)
+  }
 }
 
 function printHelp() {
@@ -994,7 +1049,7 @@ export async function runCli(argv = process.argv.slice(2)) {
   return 1
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+if (isDirectCliInvocation()) {
   runCli().then(
     (code) => process.exit(code),
     (err) => {
