@@ -137,42 +137,55 @@ describe("v1.9.0 agy usage JSON schema flexibility & legacy TSV fallback", () =>
 
   test("queryAgyQuotaUsage falls back from unsupported --json flag to plain TSV usage", async () => {
     const dir = makeTempDir("agy-usage-fallback-")
+    const logPath = path.join(dir, "invocations.log")
+    const helperPath = path.join(dir, "fake-agy.mjs")
+    fs.writeFileSync(
+      helperPath,
+      [
+        'import * as fs from "node:fs"',
+        `const logPath = ${JSON.stringify(logPath)}`,
+        "const args = process.argv.slice(2)",
+        'fs.appendFileSync(logPath, JSON.stringify(args) + "\\n", "utf8")',
+        'if (args.includes("--json")) {',
+        '  process.stderr.write("unknown flag: --json\\n")',
+        "  process.exit(2)",
+        "}",
+        'process.stdout.write("Gemini\\tFive Hour\\t88%\\tin 2h\\nClaude / GPT\\tWeekly\\t64%\\tin 4d\\n")',
+      ].join("\n"),
+      "utf8",
+    )
+
     const isWin = process.platform === "win32"
     const scriptPath = path.join(dir, isWin ? "fake-agy.cmd" : "fake-agy")
     if (isWin) {
       fs.writeFileSync(
         scriptPath,
-        [
-          "@echo off",
-          "if \"%2\"==\"--json\" (",
-          "  echo unknown flag: --json 1>&2",
-          "  exit /b 2",
-          ")",
-          "powershell -NoProfile -Command \"Write-Output ('Gemini' + [char]9 + 'Five Hour' + [char]9 + '88%' + [char]9 + 'in 2h')\"",
-        ].join("\r\n"),
+        `@echo off\r\n"${process.execPath}" "${helperPath}" %*\r\n`,
         "utf8",
       )
     } else {
       fs.writeFileSync(
         scriptPath,
-        [
-          "#!/bin/sh",
-          "if [ \"$2\" = \"--json\" ]; then",
-          "  echo 'unknown flag: --json' >&2",
-          "  exit 2",
-          "fi",
-          "printf 'Gemini\\tFive Hour\\t88%%\\tin 2h\\nClaude / GPT\\tWeekly\\t64%%\\tin 4d\\n'",
-        ].join("\n"),
+        `#!/bin/sh\nexec "${process.execPath}" "${helperPath}" "$@"\n`,
         { mode: 0o755 },
       )
     }
 
     const res = await queryAgyQuotaUsage({ binaryPath: scriptPath, timeoutMs: 8_000 })
     expect(res.ok).toBe(true)
-    expect(res.groups.length).toBeGreaterThanOrEqual(1)
+    expect(res.groups.length).toBeGreaterThanOrEqual(2)
     expect(res.groups[0]!.name).toBe("Gemini")
     expect(res.groups[0]!.buckets[0]!.remainingPercent).toBe(88)
     expect(res.groups[0]!.buckets[0]!.window).toBe("5h")
+    expect(res.groups[1]!.name).toBe("Claude / GPT")
+    expect(res.groups[1]!.buckets[0]!.remainingPercent).toBe(64)
+
+    const calls = fs
+      .readFileSync(logPath, "utf8")
+      .trim()
+      .split(/\r?\n/)
+      .map((line) => JSON.parse(line))
+    expect(calls).toEqual([["usage", "--json"], ["usage"]])
   })
 })
 

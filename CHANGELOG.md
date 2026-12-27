@@ -2,6 +2,11 @@
 
 All notable changes to `openchamber-antigravity-acp` are documented in this file.
 
+## [1.9.1] - 2026-12-27
+
+### Windows CI Fixture & Release Packaging
+- **Cross-Platform Fake CLI Harness (`test/v190-transport-and-multimodal.test.ts`)**: Replaced the Windows `.cmd` PowerShell inline-percent test fixture with a deterministic JS helper invoked by the `.cmd`/POSIX shim, verifying exact `["usage", "--json"] -> ["usage"]` fallback call ordering across Linux, macOS, and Windows.
+
 ## [1.9.0] - 2026-12-27
 
 ### Transport Hardening, Legacy Quota Fallback & Multimodal Input Normalization
