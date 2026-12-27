@@ -2,6 +2,13 @@
 
 All notable changes to `openchamber-antigravity-acp` are documented in this file.
 
+## [1.12.0] - 2026-12-27
+
+### Pre-Prompt Abort/Race Guards, Extension HTTP Hardening & Docs Sync
+- **`SessionBridgeManager` Pre-Prompt Abort & Post-Fork Stale-Reset Guards (`src/session-bridge.ts`)**: Short-circuited already-aborted `options.abortSignal` turns before `ensureAcpSession` (returning an immediate error stream with zero spawned `agy acp` workers or prompts), re-validated `disposed`, `abortSignal`, and `isStaleInstall()` after async revert-checkpoint `forkSession` and deferred storage writes so concurrent `resetSession` calls cannot resurrect wiped storage or prompt disposed workers, and called `.unref?.()` on `SETTLING_PROMPT_TIMEOUT_MS` timers.
+- **Companion Extension HTTP Hardening, Extended RPC Timeouts & Clean Shutdown (`extensions/openchamber-acp-status/service/acp-status.js`, `extensions/openchamber-acp-status/service/main.js`)**: Added early `Content-Length` `413` fast-rejection on both quota and status `POST` routes, added premature client `aborted`/`close` listener cleanup in `readBoundedBody`, increased RPC timeout budgets for `reloadModels` (`30s`) and `getDiagnostics` (`25s`) to match the Desktop GUI, and closed idle/active keep-alive sockets (`closeIdleConnections`/`closeAllConnections`) plus error logging on extension service shutdown.
+- **Documentation Sync (`README.md`)**: Documented `/agy-doctor [force]`, CLI JSONC comment protection & `--version`, and Work Status 1-click `Doctor` diagnostics.
+
 ## [1.11.0] - 2026-12-27
 
 ### CLI Symlink & Flag Hardening, Desktop Reconnect Sync & Slash-Command Polish

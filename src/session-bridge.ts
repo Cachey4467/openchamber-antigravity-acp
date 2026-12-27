@@ -1739,6 +1739,16 @@ export class SessionBridgeManager {
     return createImmediateLocalStatusStream(text, rawFinish)
   }
 
+  private createImmediateErrorStream(error: Error): ReadableStream<LanguageModelV3StreamPart> {
+    return new ReadableStream<LanguageModelV3StreamPart>({
+      start(controller) {
+        controller.enqueue({ type: "stream-start", warnings: [] })
+        controller.enqueue({ type: "error", error })
+        controller.close()
+      },
+    })
+  }
+
   createLanguageModel(modelID: string): LanguageModelV3 {
     const bridge = this
     return {
@@ -1915,6 +1925,15 @@ export class SessionBridgeManager {
           }
         }
 
+        if (options.abortSignal?.aborted) {
+          const reason = options.abortSignal.reason
+          return {
+            stream: bridge.createImmediateErrorStream(
+              reason instanceof Error ? reason : new Error("Aborted"),
+            ),
+          }
+        }
+
         await bridge.healthStore.loadPersistedCooldown()
 
         // Per-pool breaker: the global cooldown blocks everything, otherwise
@@ -1961,6 +1980,7 @@ export class SessionBridgeManager {
             ),
             new Promise<true>((resolve) => {
               settleTimer = setTimeout(() => resolve(true), SETTLING_PROMPT_TIMEOUT_MS)
+              settleTimer.unref?.()
             }),
           ])
           if (settleTimer) clearTimeout(settleTimer)
@@ -2237,6 +2257,29 @@ export class SessionBridgeManager {
         // single user turn, nothing prior) stay on the raw thin prompt.
         // pendingFreshHandoff covers the warm path: the fresh install happened
         // in an earlier call, so this turn consumes the flag to restore history.
+        // Re-validate liveness after async checkpoint forking so a concurrent
+        // resetSession, plugin disposal, or user abort cannot resurrect wiped
+        // storage or prompt a disposed process.
+        if (bridge.disposed) {
+          return {
+            stream: bridge.createImmediateTextStream(
+              "Antigravity ACP plugin was disabled or reloaded. Send a new message to continue.",
+              "plugin_disposed",
+            ),
+          }
+        }
+        if (options.abortSignal?.aborted) {
+          const reason = options.abortSignal.reason
+          return {
+            stream: bridge.createImmediateErrorStream(
+              reason instanceof Error ? reason : new Error("Aborted"),
+            ),
+          }
+        }
+        if (isStaleInstall()) {
+          throw new StaleAcpStartError()
+        }
+
         const nonSystemTurnCount = options.prompt.filter((m) => m.role !== "system").length
         const hadPendingFresh = s.pendingFreshHandoff === true
         const hadFreshStart = freshSession || hadPendingFresh
@@ -2245,6 +2288,17 @@ export class SessionBridgeManager {
           // Warm-installed fresh session deferred its storage write: persist
           // now that the first real turn consumed the handoff flag.
           await bridge.runStorageSet(sessionID, acpSessionId)
+          if (bridge.disposed) {
+            return {
+              stream: bridge.createImmediateTextStream(
+                "Antigravity ACP plugin was disabled or reloaded. Send a new message to continue.",
+                "plugin_disposed",
+              ),
+            }
+          }
+          if (isStaleInstall()) {
+            throw new StaleAcpStartError()
+          }
         }
         const promptBlocks =
           needsHandoff || (hadFreshStart && nonSystemTurnCount > 1)

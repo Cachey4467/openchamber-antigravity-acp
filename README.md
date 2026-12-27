@@ -91,7 +91,10 @@ Run pre-flight CLI/auth/quota/daemon checks (auto-discovering `service.json` or 
 bunx github:Cachey4467/openchamber-antigravity-acp doctor
 bunx github:Cachey4467/openchamber-antigravity-acp doctor --opencode-url http://127.0.0.1:49375
 bunx github:Cachey4467/openchamber-antigravity-acp setup --mode auto --bridge codemode
+bunx github:Cachey4467/openchamber-antigravity-acp --version
 ```
+
+> **JSONC safety:** `doctor` and `setup` parse both `opencode.json` and `opencode.jsonc` (with comments and trailing commas), and `setup` refuses to strip hand-written comments unless `--allow-strip-comments` is passed.
 
 ### Option 3: Clone into OpenCode's Plugin Directory
 
@@ -154,18 +157,18 @@ Registered server-side via OpenCode's `command.transform` API, so they work in *
 | `/agy-usage` | Query live Antigravity subscription quota (`agy usage --json`) and render remaining 5-hour & weekly limits per model group. |
 | `/agy-reset` | Dispose and reset the active `agy acp` child process for the current session. |
 | `/agy-reload` | Force live model & reasoning-effort discovery from `agy acp` and reload OpenCode providers. |
-| `/agy-doctor` | Run zero-token end-to-end health diagnostics (`agy` binary & version, auth method & login verification, quota pools, model catalog source & 1M context cap, loopback `oc` MCP relay, and worker pool/cooldown state). |
+| `/agy-doctor [force]` | Run zero-token end-to-end health diagnostics (`agy` binary & version, auth method & login verification, quota pools, model catalog source & 1M context cap, loopback `oc` MCP relay, and worker pool/cooldown state). Pass `force` / `--fresh` to bypass the cached quota probe. |
 
 #### OpenChamber Companion Extension (`extensions/openchamber-acp-status`)
 
 For **OpenChamber `v2.8.0+`** users (both same-host and browser/desktop clients connected to a **remote headless OpenCode server**), this repository is **directly installable as a zero-dependency OpenChamber extension**:
 
-1. **1-Click Git Install (Recommended):** Open OpenChamber **Settings -> Extensions -> Install from Git URL**, paste `https://github.com/Cachey4467/openchamber-antigravity-acp`, and approve the `service` (`agy`) capability (or upload `openchamber-acp-status-v1.11.0.zip` from GitHub Releases / **Add folder** `extensions/openchamber-acp-status`).
+1. **1-Click Git Install (Recommended):** Open OpenChamber **Settings -> Extensions -> Install from Git URL**, paste `https://github.com/Cachey4467/openchamber-antigravity-acp`, and approve the `service` (`agy`) capability (or upload `openchamber-acp-status-v1.12.0.zip` from GitHub Releases / **Add folder** `extensions/openchamber-acp-status`).
 2. **Automatic visual integration:**
    - Adds a theme-adaptive vector brand icon (`providerLogos`) for all `antigravity-acp/*` models across the model picker, chat headers, session rows, and Usage cards.
    - Registers a native **OpenChamber Usage Provider** (`provides: ["quota"]`) powering the header quota meter, **Settings -> Usage -> Antigravity ACP**, Desktop tray, and Mobile usage view via official `agy usage --json`.
    - Adds a zero-iframe **Work Status** section (`statusSection.source`) displaying live **Gemini** and **Claude / GPT** 5-hour and weekly quota progress bars with reset countdowns.
-3. **Optional remote OpenCode RPC & 1-click session controls:** Enter your OpenCode v2 server URL (and optional encrypted Basic Auth password) in **Settings -> Extensions -> Antigravity ACP** to fetch quota directly from a remote OpenCode host (even without local `agy`) and unlock 1-click **Approval Mode** (`Auto` / `Edits` / `Ask` / `Plan`), **Tool Bridge** (`+ Code Mode` / `Pure ACP`), **Reset** session, and **Reload models** controls inside Work Status.
+3. **Optional remote OpenCode RPC & 1-click session controls:** Enter your OpenCode v2 server URL (and optional encrypted Basic Auth password) in **Settings -> Extensions -> Antigravity ACP** to fetch quota directly from a remote OpenCode host (even without local `agy`) and unlock 1-click **Approval Mode** (`Auto` / `Edits` / `Ask` / `Plan`), **Tool Bridge** (`+ Code Mode` / `Pure ACP`), **Doctor** health diagnostics, **Reset** session, and **Reload models** controls inside Work Status.
 
 #### OpenCode Desktop Popover, Programmatic Controls & RPC Routes
 

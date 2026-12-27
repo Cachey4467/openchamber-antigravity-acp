@@ -768,7 +768,7 @@ export function createAcpExtensionController({
     return { ...normalizedTarget, agyBin }
   }
 
-  async function callOpenCodeRpc(cfg, method, input = {}, directory = "") {
+  async function callOpenCodeRpc(cfg, method, input = {}, directory = "", timeoutMs = 15_000) {
     if (cfg.invalidReason) {
       throw new Error(cfg.invalidReason)
     }
@@ -787,7 +787,7 @@ export function createAcpExtensionController({
       method: "POST",
       headers,
       body: JSON.stringify({ input }),
-      signal: AbortSignal.timeout(15_000),
+      signal: AbortSignal.timeout(timeoutMs),
     })
     const text = await res.text()
     let json = null
@@ -911,7 +911,7 @@ export function createAcpExtensionController({
 
     const cfg = await resolveConfig()
     if (id === "reload-models") {
-      const out = await callOpenCodeRpc(cfg, "reloadModels", {}, directory)
+      const out = await callOpenCodeRpc(cfg, "reloadModels", {}, directory, 30_000)
       return { ok: true, modelCount: out?.modelCount ?? 0 }
     }
 
@@ -924,6 +924,7 @@ export function createAcpExtensionController({
           forceUsage: true,
         },
         directory,
+        25_000,
       )
       if (isPlainObject(report)) {
         lastDoctorReport = report
@@ -1018,6 +1019,8 @@ function readBoundedBody(req, maxBytes = MAX_BODY_BYTES) {
       req.off("data", onData)
       req.off("end", onEnd)
       req.off("error", onError)
+      req.off("aborted", onAbort)
+      req.off("close", onClose)
     }
 
     const onData = (chunk) => {
@@ -1052,9 +1055,25 @@ function readBoundedBody(req, maxBytes = MAX_BODY_BYTES) {
       reject(err)
     }
 
+    const onAbort = () => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(new Error("request-aborted"))
+    }
+
+    const onClose = () => {
+      if (settled || req.complete) return
+      settled = true
+      cleanup()
+      reject(new Error("request-closed"))
+    }
+
     req.on("data", onData)
     req.on("end", onEnd)
     req.on("error", onError)
+    req.on("aborted", onAbort)
+    req.on("close", onClose)
   })
 }
 
@@ -1081,6 +1100,15 @@ export function createExtensionHttpServer({
       }
 
       if (url.pathname === QUOTA_PROVIDER_PATH && req.method === "POST") {
+        const declaredLen = Number(req.headers["content-length"])
+        if (Number.isFinite(declaredLen) && declaredLen > maxBodyBytes) {
+          sendJson(res, 413, { error: "payload-too-large" }, { Connection: "close" }, () => {
+            try {
+              req.destroy()
+            } catch {}
+          })
+          return
+        }
         try {
           const rawBody = await readBoundedBody(req, maxBodyBytes)
           const parsed = readQuotaProviderRequest(rawBody)
@@ -1121,6 +1149,15 @@ export function createExtensionHttpServer({
       }
 
       if (url.pathname === STATUS_SECTION_PATH && req.method === "POST") {
+        const declaredLen = Number(req.headers["content-length"])
+        if (Number.isFinite(declaredLen) && declaredLen > maxBodyBytes) {
+          sendJson(res, 413, { message: "Payload too large" }, { Connection: "close" }, () => {
+            try {
+              req.destroy()
+            } catch {}
+          })
+          return
+        }
         try {
           const rawBody = await readBoundedBody(req, maxBodyBytes)
           let payload = null
