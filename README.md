@@ -163,7 +163,7 @@ Registered server-side via OpenCode's `command.transform` API, so they work in *
 
 For **OpenChamber `v2.8.0+`** users (both same-host and browser/desktop clients connected to a **remote headless OpenCode server**), this repository is **directly installable as a zero-dependency OpenChamber extension**:
 
-1. **1-Click Git Install (Recommended):** Open OpenChamber **Settings -> Extensions -> Install from Git URL**, paste `https://github.com/Cachey4467/openchamber-antigravity-acp`, and approve the `service` (`agy`) capability (or upload `openchamber-acp-status-v1.12.0.zip` from GitHub Releases / **Add folder** `extensions/openchamber-acp-status`).
+1. **1-Click Git Install (Recommended):** Open OpenChamber **Settings -> Extensions -> Install from Git URL**, paste `https://github.com/Cachey4467/openchamber-antigravity-acp`, and approve the `service` (`agy`) capability (or upload `openchamber-acp-status-v1.13.0.zip` from GitHub Releases / **Add folder** `extensions/openchamber-acp-status`).
 2. **Automatic visual integration:**
    - Adds a theme-adaptive vector brand icon (`providerLogos`) for all `antigravity-acp/*` models across the model picker, chat headers, session rows, and Usage cards.
    - Registers a native **OpenChamber Usage Provider** (`provides: ["quota"]`) powering the header quota meter, **Settings -> Usage -> Antigravity ACP**, Desktop tray, and Mobile usage view via official `agy usage --json`.

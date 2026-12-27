@@ -278,12 +278,22 @@ export class CatalogAndHealthStore {
       return this.cachedUsage
     }
     if (!this.inFlightUsage) {
-      this.inFlightUsage = (async () => {
-        const res = await this.opts.queryUsage()
-        if (res.ok) {
-          this.cachedUsage = res
+      this.inFlightUsage = (async (): Promise<AcpQuotaUsage> => {
+        try {
+          const res = await this.opts.queryUsage()
+          if (res.ok) {
+            this.cachedUsage = res
+          }
+          return res
+        } catch (err) {
+          return {
+            ok: false,
+            groups: [],
+            rawText: "",
+            error: err instanceof Error ? err.message : String(err),
+            fetchedAt: Date.now(),
+          }
         }
-        return res
       })().finally(() => {
         this.inFlightUsage = undefined
       })
@@ -395,7 +405,17 @@ export class CatalogAndHealthStore {
     } catch {}
 
     const checks: AcpDiagnosticCheck[] = []
-    const ver = await this.opts.queryVersion()
+    let ver: AgyVersionProbe
+    try {
+      ver = await this.opts.queryVersion()
+    } catch (err) {
+      ver = {
+        ok: false,
+        binaryPath: "agy",
+        version: null,
+        error: err instanceof Error ? err.message : String(err),
+      }
+    }
     if (ver.ok) {
       checks.push({
         id: "agy-binary",
@@ -505,14 +525,17 @@ export class CatalogAndHealthStore {
             : g.name
         const winParts: string[] = []
         for (const b of g.buckets) {
-          if (b.remainingPercent < lowestPct) lowestPct = b.remainingPercent
+          const pct = Number.isFinite(b.remainingPercent)
+            ? Math.max(0, Math.min(100, Math.round(b.remainingPercent)))
+            : 0
+          if (pct < lowestPct) lowestPct = pct
           const w =
             b.window.toLowerCase() === "5h" || /five[- ]?hour|5[- ]?hour/i.test(b.name)
               ? "5h"
               : b.window.toLowerCase() === "weekly" || /week/i.test(b.name)
                 ? "Weekly"
                 : b.window
-          winParts.push(`${w} ${b.remainingPercent}%`)
+          winParts.push(`${w} ${pct}%`)
         }
         if (winParts.length > 0) summaries.push(`${shortGroup}: ${winParts.join(", ")}`)
       }

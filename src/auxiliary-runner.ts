@@ -21,6 +21,7 @@ import {
   buildAuxiliaryPromptBlocks,
   extractStreamedApiErrorBanner,
 } from "./history-sanitizer.js"
+import { unwrapPromptTitleMessage } from "./title-translator.js"
 import { createImmediateLocalStatusStream } from "./turn-runtime.js"
 
 export const DEFAULT_MAX_CONCURRENT_AUXILIARY = 2
@@ -156,15 +157,14 @@ export class AuxiliaryRequestRunner {
       let fallback = "Untitled Session"
       for (const msg of options.prompt) {
         if (msg.role !== "user") continue
-        const text = msg.content
+        const raw = msg.content
           .filter(
             (p): p is { type: "text"; text: string } =>
               p.type === "text" && typeof p.text === "string",
           )
           .map((p) => p.text)
           .join(" ")
-          .replace(/\s+/g, " ")
-          .trim()
+        const text = unwrapPromptTitleMessage(raw).replace(/\s+/g, " ").trim()
         if (text) {
           fallback = text.length > 60 ? `${text.slice(0, 57)}...` : text
           break
@@ -218,16 +218,15 @@ export class AuxiliaryRequestRunner {
       }
     }
 
-    let cleanedUp = false
+    const reapedSids = new Set<string>()
     const cleanupProc = async () => {
-      if (cleanedUp) return
-      cleanedUp = true
       const p = auxProc
       const sid = auxSessionId
       const rel = releaseSlot
       auxProc = undefined
       auxSessionId = undefined
       releaseSlot = undefined
+      if (!p && !sid && !rel) return
       try {
         if (p) {
           this.deps.unregisterActiveProc(p, true)
@@ -236,7 +235,8 @@ export class AuxiliaryRequestRunner {
           }
           await p.dispose().catch(() => {})
         }
-        if (sid) {
+        if (sid && !reapedSids.has(sid)) {
+          reapedSids.add(sid)
           this.deps.cleanConversations([sid])
         }
       } finally {
@@ -370,15 +370,30 @@ export class AuxiliaryRequestRunner {
             this.deps.registerActiveProc(proc)
 
             await proc.initialize()
+            if (finished || this.deps.isDisposed() || options.abortSignal?.aborted) {
+              throw new Error(
+                this.deps.isDisposed() ? "Antigravity ACP plugin disposed" : "Aborted",
+              )
+            }
             try {
               await proc.authenticate()
             } catch (err) {
               const msg = err instanceof Error ? err.message : String(err)
               if (!/already (authenticated|logged in|signed in)/i.test(msg)) throw err
             }
+            if (finished || this.deps.isDisposed() || options.abortSignal?.aborted) {
+              throw new Error(
+                this.deps.isDisposed() ? "Antigravity ACP plugin disposed" : "Aborted",
+              )
+            }
             const sess = await proc.newSession({ cwd, mcpServers: [] })
             if (!sess?.sessionId) throw new Error("Auxiliary ACP session returned empty sessionId")
             auxSessionId = String(sess.sessionId)
+            if (finished || this.deps.isDisposed() || options.abortSignal?.aborted) {
+              throw new Error(
+                this.deps.isDisposed() ? "Antigravity ACP plugin disposed" : "Aborted",
+              )
+            }
             await proc.setMode(auxSessionId, "plan").catch(() => {})
             try {
               await proc.setModel(auxSessionId, target.acpModelId)

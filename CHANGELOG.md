@@ -2,6 +2,13 @@
 
 All notable changes to `openchamber-antigravity-acp` are documented in this file.
 
+## [1.13.0] - 2026-12-27
+
+### Auxiliary Worker Slot-Leak Fix, Diagnostics Resilience & Persistence Cleanup
+- **`AuxiliaryRequestRunner` Concurrency Slot-Leak Fix & Title Unwrapping (`src/auxiliary-runner.ts`)**: Replaced the single-shot `cleanedUp` boolean in `cleanupProc` with atomic resource-stealing cleanup (plus deduplicated `reapedSids`) and post-`initialize`/`authenticate`/`newSession` abort checks so aborting a compaction mid-startup can never leak `inFlight` worker slots or strand late `auxSessionId` records on disk; unwrapped OpenCode `<message>` / `<conversation>` prompt templates in the local `title` fallback path.
+- **`CatalogAndHealthStore` Crash-Proof Probes & Quota Sanitization (`src/catalog-health-store.ts`)**: Guarded `queryUsage()` and `queryVersion()` against unexpected rejections inside `getUsage` and `buildDiagnostics`, and clamped non-finite (`NaN`) quota percentages before computing lowest-window health warnings.
+- **`SessionPersistenceStore` Independent Multi-Key Cleanup & Security Docs (`src/session-persistence.ts`, `SECURITY.md`)**: Isolated individual `storage.remove` calls in `removeSessionId` and `clearTitleState` so a failure removing one key never skips purging companion turn-count or legacy subtitle keys; updated `SECURITY.md` with the Windows batch-shim control-char guard, early `Content-Length` `413` fast-rejection, and outbound URL credential stripping.
+
 ## [1.12.0] - 2026-12-27
 
 ### Pre-Prompt Abort/Race Guards, Extension HTTP Hardening & Docs Sync

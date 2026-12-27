@@ -81,6 +81,8 @@ export class SessionPersistenceStore {
   async removeSessionId(sessionID: string): Promise<void> {
     try {
       await Effect.runPromise(this.ctx.storage.remove(`${STORAGE_KEY_PREFIX}${sessionID}`))
+    } catch {}
+    try {
       await Effect.runPromise(
         this.ctx.storage.remove(`${TURN_COUNT_STORAGE_KEY_PREFIX}${sessionID}`),
       )
@@ -286,6 +288,8 @@ export class SessionPersistenceStore {
       await Effect.runPromise(
         this.ctx.storage.remove(`${TITLE_STATE_STORAGE_KEY_PREFIX}${sessionID}`),
       )
+    } catch {}
+    try {
       await Effect.runPromise(
         this.ctx.storage.remove(`${TITLE_SUBTITLE_STORAGE_KEY_PREFIX}${sessionID}`),
       )
