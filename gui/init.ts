@@ -1091,27 +1091,45 @@ export default plugin.defineWindow((ctx) => {
       ]
         .filter(Boolean)
         .join(" · ")
+      const diagAlert =
+        lastDiagnostics.checks.find((c) => c.status === "fail") ??
+        lastDiagnostics.checks.find((c) => c.status === "warn")
+      const diagRows: UiNode[] = [
+        ui.row({ key: "doctor-head", gap: 7, align: "center" }, [
+          ui.box({ key: "doc-dot", w: 6, h: 6, radius: 999, fill: diagTone, shrink: false }),
+          ui.text(`Diagnostics: ${summary}`, {
+            key: "doc-text",
+            size: 11,
+            color: "text-muted",
+            truncate: true,
+            grow: 1,
+          }),
+        ]),
+      ]
+      if (diagAlert) {
+        const hintSuffix = diagAlert.hint ? ` (${diagAlert.hint})` : ""
+        diagRows.push(
+          ui.text(`${diagAlert.label}: ${diagAlert.detail}${hintSuffix}`, {
+            key: "doc-alert",
+            size: 11,
+            color: diagAlert.status === "fail" ? "status-danger" : "status-warning",
+            lineHeight: 15,
+            maxLines: 3,
+            wrap: true,
+          }),
+        )
+      }
       children.push(
-        ui.row(
+        ui.col(
           {
             key: "doctor-summary",
-            gap: 7,
-            align: "center",
+            gap: 4,
             pad: 7,
             radius: 7,
             fill: "bg-base",
             border: "border-weak",
           },
-          [
-            ui.box({ key: "doc-dot", w: 6, h: 6, radius: 999, fill: diagTone, shrink: false }),
-            ui.text(`Diagnostics: ${summary}`, {
-              key: "doc-text",
-              size: 11,
-              color: "text-muted",
-              truncate: true,
-              grow: 1,
-            }),
-          ],
+          diagRows,
         ),
       )
     }
@@ -1358,6 +1376,8 @@ export default plugin.defineWindow((ctx) => {
       try {
         const report = await rpcDiagnostics(target?.sessionID, target?.directory)
         if (disposed) return
+        lastDiagnostics = report
+        bump()
         const failing = report.checks.find((c) => c.status === "fail")
         if (failing) {
           Toast.Error(

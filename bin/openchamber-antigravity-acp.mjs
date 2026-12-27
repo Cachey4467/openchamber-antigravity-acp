@@ -200,6 +200,107 @@ function matchesOurPluginSpec(spec) {
   )
 }
 
+/**
+ * Strips `//` line comments, `/* ... *\/` block comments, and trailing commas
+ * outside double-quoted JSON strings without external dependencies.
+ */
+export function stripJsonc(raw) {
+  const src = String(raw ?? "")
+  let withoutComments = ""
+  let inString = false
+  let escaped = false
+  let hasComments = false
+
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i]
+    const next = src[i + 1]
+    if (inString) {
+      withoutComments += ch
+      if (escaped) {
+        escaped = false
+      } else if (ch === "\\") {
+        escaped = true
+      } else if (ch === '"') {
+        inString = false
+      }
+      continue
+    }
+    if (ch === '"') {
+      inString = true
+      withoutComments += ch
+      continue
+    }
+    if (ch === "/" && next === "/") {
+      hasComments = true
+      i += 2
+      while (i < src.length && src[i] !== "\n") i++
+      if (i < src.length) withoutComments += "\n"
+      continue
+    }
+    if (ch === "/" && next === "*") {
+      hasComments = true
+      i += 2
+      while (i < src.length && !(src[i] === "*" && src[i + 1] === "/")) {
+        if (src[i] === "\n") withoutComments += "\n"
+        i++
+      }
+      i++
+      continue
+    }
+    withoutComments += ch
+  }
+
+  let cleaned = ""
+  inString = false
+  escaped = false
+  for (let i = 0; i < withoutComments.length; i++) {
+    const ch = withoutComments[i]
+    if (inString) {
+      cleaned += ch
+      if (escaped) {
+        escaped = false
+      } else if (ch === "\\") {
+        escaped = true
+      } else if (ch === '"') {
+        inString = false
+      }
+      continue
+    }
+    if (ch === '"') {
+      inString = true
+      cleaned += ch
+      continue
+    }
+    if (ch === ",") {
+      let j = i + 1
+      while (j < withoutComments.length && /\s/.test(withoutComments[j])) j++
+      if (withoutComments[j] === "}" || withoutComments[j] === "]") {
+        continue
+      }
+    }
+    cleaned += ch
+  }
+
+  return { cleaned, hasComments }
+}
+
+export function parseJsoncObject(raw) {
+  const { cleaned, hasComments } = stripJsonc(raw)
+  const parsed = JSON.parse(cleaned)
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Root JSON value must be an object")
+  }
+  return { doc: parsed, hasComments }
+}
+
+function resolveExistingConfigFile(configDir) {
+  const jsonFile = path.join(configDir, "opencode.json")
+  if (fs.existsSync(jsonFile)) return jsonFile
+  const jsoncFile = path.join(configDir, "opencode.jsonc")
+  if (fs.existsSync(jsoncFile)) return jsoncFile
+  return jsonFile
+}
+
 export function inspectPluginDirectorySymlinks(configDir) {
   const pluginsDir = path.join(configDir, "plugins")
   const warnings = []
@@ -224,11 +325,12 @@ export function setupOpenCodeConfig({
   mode,
   bridge,
   dryRun = false,
+  allowStripComments = false,
   env = process.env,
   platform = process.platform,
 } = {}) {
   const resolvedConfigDir = resolveOpenCodeConfigDir(configDir, env, platform)
-  const configFile = path.join(resolvedConfigDir, "opencode.json")
+  const configFile = resolveExistingConfigFile(resolvedConfigDir)
 
   let normalizedMode
   if (mode !== undefined && mode !== "") {
@@ -250,16 +352,15 @@ export function setupOpenCodeConfig({
 
   let doc = {}
   let existed = false
+  let hasComments = false
   if (fs.existsSync(configFile)) {
     existed = true
     const raw = fs.readFileSync(configFile, "utf8").trim()
     if (raw) {
       try {
-        const parsed = JSON.parse(raw)
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-          throw new Error("Root JSON value must be an object")
-        }
-        doc = parsed
+        const parsed = parseJsoncObject(raw)
+        doc = parsed.doc
+        hasComments = parsed.hasComments
       } catch (err) {
         throw new Error(
           `Cannot safely modify ${configFile}: ${err instanceof Error ? err.message : String(err)}`,
@@ -268,7 +369,9 @@ export function setupOpenCodeConfig({
     }
   }
 
-  const existingPlugins = Array.isArray(doc.plugins) ? [...doc.plugins] : []
+  const pluginsKey =
+    !Array.isArray(doc.plugins) && Array.isArray(doc.plugin) ? "plugin" : "plugins"
+  const existingPlugins = Array.isArray(doc[pluginsKey]) ? [...doc[pluginsKey]] : []
   const idx = existingPlugins.findIndex((item) => {
     if (typeof item === "string") return matchesOurPluginSpec(item)
     if (item && typeof item === "object" && typeof item.package === "string") {
@@ -301,9 +404,15 @@ export function setupOpenCodeConfig({
     existingPlugins.push(nextEntry)
   }
 
+  if (hasComments && action !== "unchanged" && !dryRun && !allowStripComments) {
+    throw new Error(
+      `Refusing to overwrite JSONC comments in ${configFile}. Run "opencode plugin add ${packageSpec}" to preserve comments, or pass --allow-strip-comments.`,
+    )
+  }
+
   const nextDoc = {
     ...doc,
-    plugins: existingPlugins,
+    [pluginsKey]: existingPlugins,
   }
   const serialized = `${JSON.stringify(nextDoc, null, 2)}\n`
 
@@ -585,6 +694,25 @@ export async function runCliDoctor({
         ? null
         : "Export GEMINI_API_KEY or switch ANTIGRAVITY_ACP_AUTH_METHOD=oauth-personal.",
     })
+  } else if (authMethod === "agent-platform") {
+    const project = (env.GOOGLE_CLOUD_PROJECT || "").trim()
+    const location = (env.GOOGLE_CLOUD_LOCATION || "").trim()
+    const ok = Boolean(project)
+    checks.push({
+      id: "acp-auth",
+      label: "Authentication",
+      status: ok ? (location ? "pass" : "warn") : "fail",
+      detail: ok
+        ? location
+          ? `agent-platform (GOOGLE_CLOUD_PROJECT & GOOGLE_CLOUD_LOCATION set)`
+          : `agent-platform (GOOGLE_CLOUD_PROJECT set, GOOGLE_CLOUD_LOCATION unset)`
+        : "agent-platform selected, but GOOGLE_CLOUD_PROJECT is missing",
+      hint: !ok
+        ? "Export GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION with Application Default Credentials."
+        : !location
+          ? "Set GOOGLE_CLOUD_LOCATION (for example us-central1) for Vertex Agent Platform."
+          : null,
+    })
   } else {
     const usageOut = await execProbe(resolvedAgy, ["usage", "--json"], env, 15_000)
     const parsedUsage = parseAgyUsageOutput(usageOut.stdout)
@@ -643,15 +771,20 @@ export async function runCliDoctor({
         : "If OpenCode runs via a custom path or systemd unit, pass OPENCODE_BIN or verify opencodev2 service directly.",
   })
 
-  // 4. OpenCode plugin registration & directory symlink audit
-  const configFile = path.join(resolvedConfigDir, "opencode.json")
+  // 4. OpenCode plugin registration & directory symlink audit (supports opencode.json & opencode.jsonc)
+  const configFile = resolveExistingConfigFile(resolvedConfigDir)
   const pluginsDir = path.join(resolvedConfigDir, "plugins")
   let registeredInJson = false
   if (fs.existsSync(configFile)) {
     try {
-      const parsed = JSON.parse(fs.readFileSync(configFile, "utf8"))
-      if (Array.isArray(parsed?.plugins)) {
-        registeredInJson = parsed.plugins.some((item) =>
+      const { doc: parsed } = parseJsoncObject(fs.readFileSync(configFile, "utf8"))
+      const pluginList = Array.isArray(parsed?.plugins)
+        ? parsed.plugins
+        : Array.isArray(parsed?.plugin)
+          ? parsed.plugin
+          : null
+      if (pluginList) {
+        registeredInJson = pluginList.some((item) =>
           typeof item === "string"
             ? matchesOurPluginSpec(item)
             : item && typeof item === "object" && matchesOurPluginSpec(item.package),
@@ -761,8 +894,9 @@ function printHelp() {
       "",
       "Usage:",
       "  openchamber-antigravity-acp doctor [--config-dir <dir>] [--agy-bin <path>] [--opencode-url <url>] [--opencode-password <pw>] [--json]",
-      "  openchamber-antigravity-acp setup [--config-dir <dir>] [--mode <auto|accept-edits|ask|plan>] [--bridge <codemode|pure-acp>] [--local] [--dry-run] [--json]",
+      "  openchamber-antigravity-acp setup [--config-dir <dir>] [--mode <auto|accept-edits|ask|plan>] [--bridge <codemode|pure-acp>] [--local] [--allow-strip-comments] [--dry-run] [--json]",
       "  openchamber-antigravity-acp pack-extension [--out <path.zip>] [--json]",
+      "  openchamber-antigravity-acp --version [--json]",
       "",
     ].join("\n"),
   )
@@ -771,6 +905,16 @@ function printHelp() {
 export async function runCli(argv = process.argv.slice(2)) {
   const { positional, flags } = parseFlags(argv)
   const sub = positional[0] || "help"
+
+  if (flags.version || sub === "version" || sub === "-v") {
+    const pkg = JSON.parse(fs.readFileSync(path.join(PACKAGE_ROOT, "package.json"), "utf8"))
+    if (flags.json) {
+      process.stdout.write(`${JSON.stringify({ name: pkg.name, version: pkg.version })}\n`)
+    } else {
+      process.stdout.write(`${pkg.version}\n`)
+    }
+    return 0
+  }
 
   if (flags.help || sub === "help" || sub === "-h") {
     printHelp()
@@ -816,6 +960,7 @@ export async function runCli(argv = process.argv.slice(2)) {
       mode: typeof flags.mode === "string" ? flags.mode : undefined,
       bridge: typeof flags.bridge === "string" ? flags.bridge : undefined,
       dryRun: Boolean(flags["dry-run"]),
+      allowStripComments: Boolean(flags["allow-strip-comments"]),
     })
     if (flags.json) {
       process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)

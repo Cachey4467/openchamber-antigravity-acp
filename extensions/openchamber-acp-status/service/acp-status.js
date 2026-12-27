@@ -642,6 +642,70 @@ export async function readOpenChamberSettings(env = process.env, fetchImpl = glo
   }
 }
 
+export function normalizeOpenCodeRpcTarget({
+  rawUrl = "",
+  fallbackUsername = "opencode",
+  fallbackPassword = "",
+} = {}) {
+  const trimmed = String(rawUrl ?? "").trim()
+  if (!trimmed) {
+    return {
+      configured: false,
+      opencodeUrl: "",
+      opencodeUsername: String(fallbackUsername || "opencode").trim() || "opencode",
+      opencodePassword: String(fallbackPassword ?? ""),
+      invalidReason: null,
+    }
+  }
+  let parsed
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    return {
+      configured: true,
+      opencodeUrl: "",
+      opencodeUsername: String(fallbackUsername || "opencode").trim() || "opencode",
+      opencodePassword: String(fallbackPassword ?? ""),
+      invalidReason: `Invalid OpenCode server URL "${trimmed.replace(/\/\/[^/@]+@/, "//")}"`,
+    }
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return {
+      configured: true,
+      opencodeUrl: "",
+      opencodeUsername: String(fallbackUsername || "opencode").trim() || "opencode",
+      opencodePassword: String(fallbackPassword ?? ""),
+      invalidReason: `Unsupported OpenCode server URL protocol "${parsed.protocol}" (expected http: or https:)`,
+    }
+  }
+  let urlUser = ""
+  let urlPass = ""
+  try {
+    urlUser = parsed.username ? decodeURIComponent(parsed.username) : ""
+    urlPass = parsed.password ? decodeURIComponent(parsed.password) : ""
+  } catch {
+    urlUser = parsed.username
+    urlPass = parsed.password
+  }
+  parsed.username = ""
+  parsed.password = ""
+  const cleanUrl = parsed.toString().replace(/\/+$/, "")
+  return {
+    configured: true,
+    opencodeUrl: cleanUrl,
+    opencodeUsername:
+      (urlUser || String(fallbackUsername || "opencode")).trim() || "opencode",
+    opencodePassword: urlPass || String(fallbackPassword ?? ""),
+    invalidReason: null,
+  }
+}
+
+function normalizeAcpModelId(rawModelId) {
+  const s = String(rawModelId ?? "").trim()
+  if (!s) return ""
+  return s.startsWith("antigravity-acp/") ? s.slice("antigravity-acp/".length) : s
+}
+
 export function createAcpExtensionController({
   env = process.env,
   fetchImpl = globalThis.fetch,
@@ -656,16 +720,29 @@ export function createAcpExtensionController({
 
   async function resolveConfig() {
     const settings = await readSettings()
-    const opencodeUrl = String(settings["opencode-url"] ?? env.OPENCODE_SERVER_URL ?? "")
-      .trim()
-      .replace(/\/+$/, "")
-    const opencodeUsername = String(settings["opencode-username"] ?? "opencode").trim() || "opencode"
-    const opencodePassword = String(settings["opencode-password"] ?? env.OPENCODE_SERVER_PASSWORD ?? "")
+    const rawUrl = String(settings["opencode-url"] ?? env.OPENCODE_SERVER_URL ?? "").trim()
+    const fallbackUsername =
+      String(settings["opencode-username"] ?? env.OPENCODE_SERVER_USERNAME ?? "opencode").trim() ||
+      "opencode"
+    const fallbackPassword = String(
+      settings["opencode-password"] ??
+        env.OPENCODE_SERVER_PASSWORD ??
+        env.OPENCODE_PASSWORD ??
+        "",
+    )
+    const normalizedTarget = normalizeOpenCodeRpcTarget({
+      rawUrl,
+      fallbackUsername,
+      fallbackPassword,
+    })
     const agyBin = String(settings["agy-bin"] ?? env.AGY_BIN ?? "").trim()
-    return { opencodeUrl, opencodeUsername, opencodePassword, agyBin }
+    return { ...normalizedTarget, agyBin }
   }
 
   async function callOpenCodeRpc(cfg, method, input = {}, directory = "") {
+    if (cfg.invalidReason) {
+      throw new Error(cfg.invalidReason)
+    }
     if (!cfg.opencodeUrl) {
       throw new Error("Configure OpenCode server URL in Settings -> Extensions -> Antigravity ACP to use live session RPC controls.")
     }
@@ -758,13 +835,28 @@ export function createAcpExtensionController({
     return toOpenChamberQuotaUsageData(usage)
   }
 
-  async function readStatusSection({ sessionId = "", directory = "" } = {}) {
+  async function readStatusSection({ sessionId = "", directory = "", modelId = "" } = {}) {
     const cfg = await resolveConfig()
+    if (cfg.invalidReason) {
+      const localUsage = await localUsageRunner({ customBin: cfg.agyBin, env })
+      return buildWorkStatusView({
+        usage: localUsage,
+        sessionState: null,
+        doctorReport: lastDoctorReport,
+        rpcConfigured: false,
+        sessionError: cfg.invalidReason,
+        nowMs: now(),
+      })
+    }
     const rpcConfigured = Boolean(cfg.opencodeUrl)
+    const cleanModelId = normalizeAcpModelId(modelId)
+    const statePayload = cleanModelId
+      ? { sessionID: sessionId, modelID: cleanModelId }
+      : { sessionID: sessionId }
     const [usage, sessionOutcome] = await Promise.all([
       getUsage({ force: false, directory }),
       rpcConfigured && sessionId
-        ? callOpenCodeRpc(cfg, "getState", { sessionID: sessionId }, directory).then(
+        ? callOpenCodeRpc(cfg, "getState", statePayload, directory).then(
             (state) => ({ state, error: null }),
             (err) => ({ state: null, error: err instanceof Error ? err.message : String(err) }),
           )
@@ -987,7 +1079,9 @@ export function createExtensionHttpServer({
         try {
           const sessionId = url.searchParams.get("sessionId") ?? ""
           const directory = url.searchParams.get("directory") ?? ""
-          const view = await ctrl.readStatusSection({ sessionId, directory })
+          const modelId =
+            url.searchParams.get("modelId") ?? url.searchParams.get("model") ?? ""
+          const view = await ctrl.readStatusSection({ sessionId, directory, modelId })
           sendJson(res, 200, view)
         } catch (err) {
           sendJson(res, 500, {

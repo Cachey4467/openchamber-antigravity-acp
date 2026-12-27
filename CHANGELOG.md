@@ -2,6 +2,13 @@
 
 All notable changes to `openchamber-antigravity-acp` are documented in this file.
 
+## [1.8.0] - 2026-12-27
+
+### Cross-Client Parity: Companion Extension, CLI JSONC & Vertex Diagnostics
+- **OpenChamber Companion Extension URL Auth & Model-Aware Cooldown Parity (`extensions/openchamber-acp-status/service/acp-status.js`, `src/session-bridge.ts`)**: Added `normalizeOpenCodeRpcTarget` to extract embedded `username:password@` URL credentials into Basic Auth headers and strip userinfo before calling WHATWG `fetch()` (preventing Node/Bun `TypeError` crashes and credential leaks in error notes), added `OPENCODE_PASSWORD` fallback parity, validated `http:`/`https:` schemes safely, and forwarded `modelId` (`antigravity-acp/*` normalized) to `getState` for fresh-tab per-bucket cooldown resolution.
+- **CLI JSONC (`opencode.json` / `opencode.jsonc`) Support, Comment Guard & `--version` (`bin/openchamber-antigravity-acp.mjs`)**: Added zero-dependency string-aware JSONC parsing (`//`, `/* ... */`, and trailing commas) across `doctor` and `setup`, preserved hand-written JSONC comments by refusing destructive comment overwrites unless `--allow-strip-comments` is passed, and added `--version` / `-v` (`--json`).
+- **Vertex `agent-platform` & Desktop Popover Diagnostics Parity (`src/catalog-health-store.ts`, `bin/openchamber-antigravity-acp.mjs`, `gui/init.ts`)**: Aligned `/agy-doctor` and CLI `doctor` to validate `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION` when `ANTIGRAVITY_ACP_AUTH_METHOD=agent-platform` (instead of running consumer `agy usage`), synced Command Palette diagnostics runs into the Desktop popover state, and rendered inline `warn`/`fail` diagnostic alert details inside the Desktop `ACP` popover.
+
 ## [1.7.0] - 2026-12-27
 
 ### Session Lifecycle Deep Module & Concurrency Race Hardening

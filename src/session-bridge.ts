@@ -1170,7 +1170,10 @@ export class SessionBridgeManager {
         ? (s.contextSnapshot?.mcpDescriptors.length ?? s.lastRelayedToolCount ?? 0)
         : 0
       : 0
-    const normalizedModel = typeof modelID === "string" ? modelID.trim() : ""
+    const rawModel = typeof modelID === "string" ? modelID.trim() : ""
+    const normalizedModel = rawModel.startsWith(`${ACP_PROVIDER_ID}/`)
+      ? rawModel.slice(ACP_PROVIDER_ID.length + 1)
+      : rawModel
     const cooldown = normalizedModel
       ? this.healthStore.cooldownForModel(normalizedModel)
       : this.healthStore.activeCooldownForLastModel(s?.lastModelId)

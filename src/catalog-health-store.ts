@@ -442,6 +442,26 @@ export class CatalogAndHealthStore {
           ? null
           : "Export GEMINI_API_KEY on the OpenCode server host or set ANTIGRAVITY_ACP_AUTH_METHOD=oauth-personal.",
       })
+    } else if (authMethod === "agent-platform") {
+      const project = process.env.GOOGLE_CLOUD_PROJECT?.trim() ?? ""
+      const location = process.env.GOOGLE_CLOUD_LOCATION?.trim() ?? ""
+      authOk = Boolean(project)
+      authDetail = authOk
+        ? location
+          ? "agent-platform (GOOGLE_CLOUD_PROJECT & GOOGLE_CLOUD_LOCATION set)"
+          : "agent-platform (GOOGLE_CLOUD_PROJECT set, GOOGLE_CLOUD_LOCATION unset)"
+        : "agent-platform selected, but GOOGLE_CLOUD_PROJECT is missing"
+      checks.push({
+        id: "acp-auth",
+        label: "Authentication",
+        status: authOk ? (location ? "pass" : "warn") : "fail",
+        detail: authDetail,
+        hint: !authOk
+          ? "Export GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION with Application Default Credentials on the OpenCode server host."
+          : !location
+            ? "Set GOOGLE_CLOUD_LOCATION (for example us-central1) for Vertex Agent Platform."
+            : null,
+      })
     } else {
       usageRes = await this.getUsage({ force: Boolean(runtime.forceUsage) })
       if (usageRes.ok) {
