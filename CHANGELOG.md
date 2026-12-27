@@ -2,6 +2,13 @@
 
 All notable changes to `openchamber-antigravity-acp` are documented in this file.
 
+## [1.6.0] - 2026-12-27
+
+### Stream Reducer Deep Module, Unified API-Error Teardown & SDK Sync
+- **`AcpUpdateStreamReducer` Deep-Module Extraction (`src/update-stream-reducer.ts`, `src/session-bridge.ts`)**: Isolated `session/update` notification reduction, 60ms relayed MCP `tool-calls` step flushing, background native tool step-seam settlement, and turn-stop finalization out of `src/session-bridge.ts` (-597 net lines, bringing `src/session-bridge.ts` down to 2,887 lines from 6,053 lines).
+- **Unified API-Error Teardown & Deferred Lazy MCP Wrapper Hygiene (`src/update-stream-reducer.ts`, `src/turn-runtime.ts`)**: Consolidated duplicated streamed-banner and rejected-prompt circuit-breaker paths into `haltTurnOnUpstreamApiError` (guarding `s.proc === targetProc` against stale process teardown clobbers, clearing `procUsedForTurn` & `acpToolsSignature` on global halts, and reporting exact quota bucket names), and flushed unconfirmed non-`"oc"` `deferredMcpWrappers` on normal `end_turn` while suppressing half-streamed wrapper stubs on `steer_yield`.
+- **OpenChamber SDK `2.12.1` Sync (`package.json`, `bun.lock`)**: Updated `@openchamber/sdk` to `2.12.1` and verified root & companion extension manifests against `openchamber-guest-check`.
+
 ## [1.5.0] - 2026-12-27
 
 ### Interactive Gate Deep Module & Causal Post-Elicitation Steer Ordering

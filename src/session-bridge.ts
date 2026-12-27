@@ -33,20 +33,15 @@ import {
 } from "./acp-client.js"
 import {
   ACP_DEFAULT_CONTEXT_LIMIT,
-  LAZY_MCP_WRAPPER_TOOLS,
-  MIN_VALID_CONTEXT_LIMIT,
   buildDescriptors,
   buildHostMcpInstructions,
   buildUsage,
   extractMcpWrapperServerName,
   extractPermissionResources,
-  extractToolContentText,
   hasRestrictiveSessionPermissions,
-  isGlobalBreakerError,
   isReadOnlyAgent,
   isRecoverableConversationLockError,
   isRelayedOcToolCall,
-  isTerminalToolStatus,
   mapAgyToolToOpenCodePermissionAction,
   parseContextLimit,
   parseDefaultAcpMode,
@@ -72,7 +67,6 @@ import {
   buildTextOnlyHandoffPromptBlocks,
   buildThinAcpPromptBlocks,
   computePromptPrefixFingerprint,
-  extractStreamedApiErrorBanner,
   extractToolResultsFromPrompt,
   extractUserBlocksAfterToolResults,
   hasCompactionMarker,
@@ -99,20 +93,15 @@ import {
 } from "./session-persistence.js"
 import {
   abortAndClearTurnPendingState,
-  closeOpenTurnBlocks,
   createActiveTurn,
   createImmediateLocalStatusStream,
-  detachTurnController,
-  emitNativeToolCallParts,
-  emitTurnPart,
-  finishBackgroundNativeToolParts,
   finishTurnControllerWithError,
-  finishUnconfirmedNativeToolParts,
   isSteerYieldBlocked,
   type ActiveTurn,
   type PendingInboxEntry,
   type PendingMcpCall,
 } from "./turn-runtime.js"
+import { AcpUpdateStreamReducer } from "./update-stream-reducer.js"
 import {
   AcpWorkerPool,
   DEFAULT_MAIN_IDLE_TTL_MS,
@@ -122,7 +111,6 @@ import {
   MAX_IDLE_SESSIONS,
   type WarmSpare,
 } from "./worker-pool.js"
-import { parseSudoSecretCommand } from "./sudo-secret.js"
 import type { AcpDiagnosticsReport, AcpQuotaUsage } from "./rpc.js"
 
 export {
@@ -299,6 +287,7 @@ export class SessionBridgeManager {
   private readonly auxiliaryRunner: AuxiliaryRequestRunner
   private readonly workerPool: AcpWorkerPool<BridgeSession>
   private readonly interactions: SessionInteractionController<BridgeSession>
+  private readonly streamReducer: AcpUpdateStreamReducer<BridgeSession>
   private sessions = new Map<string, BridgeSession>()
   private onStateChanged?: (sessionID: string) => void
   private createProcFn: (options: AcpProcessOptions) => AcpProcess
@@ -436,6 +425,21 @@ export class SessionBridgeManager {
       dispatchPromotedContinuationSteer: (s, turn, blocks) =>
         this.dispatchPromotedContinuationSteer(s, turn, blocks),
       finalizeTurnStop: (s, turn) => this.finalizeTurnStop(s, turn),
+    })
+    this.streamReducer = new AcpUpdateStreamReducer<BridgeSession>({
+      onSessionInfoTitleUpdate: (s, title) =>
+        this.persistence.handleSessionInfoTitleUpdate(s, title),
+      noteModelContextSize: (modelID, size) => this.noteModelContextSize(modelID, size),
+      canRedirectSudoToSecret: (s) => this.canRedirectSudoToSecret(s),
+      requestSteerYield: (s, turn) => this.requestSteerYield(s, turn),
+      tripCircuitBreaker: (reason, bucket) =>
+        this.healthStore.tripCircuitBreaker(reason, bucket),
+      markIntentionalDispose: (proc) => this.workerPool.markIntentionalDispose(proc),
+      removeStoredSessionId: (sessionID) => this.runStorageRemove(sessionID),
+      persistCommittedTurnCount: (s, count) =>
+        this.persistence.persistCommittedTurnCount(s, count),
+      markSessionIdle: (sessionID) => this.markSessionIdle(sessionID),
+      notifySessionChanged: (sessionID) => this.notifyChanged(sessionID),
     })
     this.workerPool = new AcpWorkerPool<BridgeSession>({
       defaultCwd,
@@ -1545,45 +1549,7 @@ export class SessionBridgeManager {
     rawFinish: string,
     local = false,
   ): void {
-    abortAndClearTurnPendingState(turn, text)
-
-    this.closeOpenBlocks(turn)
-    this.finishUnconfirmedNativeTools(turn)
-    const textId = `t_${++turn.partSeq}`
-    const meta = local
-      ? { providerMetadata: { [ACP_PROVIDER_ID]: { localStatus: true } } }
-      : { providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } } }
-    this.emitPart(turn, {
-      type: "text-start",
-      id: textId,
-      ...meta,
-    })
-    this.emitPart(turn, {
-      type: "text-delta",
-      id: textId,
-      delta: text,
-    })
-    this.emitPart(turn, {
-      type: "text-end",
-      id: textId,
-      ...meta,
-    })
-    this.emitPart(turn, {
-      type: "finish",
-      finishReason: { unified: "stop", raw: rawFinish },
-      usage: buildUsage(turn.promptResult?.usage, s.lastContextUsed),
-      ...meta,
-    })
-    const ctrl = this.detachController(turn)
-    try {
-      ctrl?.close()
-    } catch {}
-    if (s.activeTurn === turn) {
-      s.activeTurn = undefined
-    }
-    if (s.proc && !s.proc.isClosed && s.acpSessionId) {
-      void this.markSessionIdle(s.sessionID)
-    }
+    this.streamReducer.finishTurnCleanStop(s, turn, text, rawFinish, local)
   }
 
   async disposeAll(): Promise<void> {
@@ -2287,77 +2253,7 @@ export class SessionBridgeManager {
   }
 
   private scheduleFlushToolCalls(s: BridgeSession, turn: ActiveTurn): void {
-    if (turn.flushTimer) clearTimeout(turn.flushTimer)
-    turn.flushTimer = setTimeout(() => {
-      turn.flushTimer = undefined
-      this.tryFlushToolCalls(s, turn)
-    }, 60)
-  }
-
-  private tryFlushToolCalls(s: BridgeSession, turn: ActiveTurn): void {
-    if (!turn.controller) return
-    // Wait for any concurrent Antigravity native hosted tool calls to settle first
-    if (turn.activeNativeTools.size > 0) return
-
-    const unsent = [...turn.pendingMcpCalls.values()].filter((c) => !c.emittedToOpenCode)
-    if (unsent.length === 0) return
-
-    this.closeOpenBlocks(turn)
-    // OpenCode's step publisher tracks tool calls strictly per step. Settle any
-    // backgrounded native tools inside this step before yielding `tool-calls` so
-    // Step 1 does not record `tool.result-missing` and Step 2+ never receives an
-    // orphan `tool-result` (`Tool result before call`).
-    this.finishBackgroundNativeTools(
-      turn,
-      "Tool continued running in background across OpenCode tool-relay step.",
-    )
-    for (const call of unsent) {
-      call.emittedToOpenCode = true
-      turn.dispatchedCallIds.add(call.toolCallId)
-      const jsonInput = JSON.stringify(call.args ?? {})
-      this.emitPart(turn, {
-        type: "tool-input-start",
-        id: call.toolCallId,
-        toolName: call.openCodeToolName,
-        providerExecuted: false,
-      })
-      this.emitPart(turn, {
-        type: "tool-input-delta",
-        id: call.toolCallId,
-        delta: jsonInput,
-      })
-      this.emitPart(turn, {
-        type: "tool-input-end",
-        id: call.toolCallId,
-      })
-      this.emitPart(turn, {
-        type: "tool-call",
-        toolCallId: call.toolCallId,
-        toolName: call.openCodeToolName,
-        input: jsonInput,
-        providerExecuted: false,
-        providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
-      })
-    }
-
-    const finishReason: LanguageModelV3FinishReason = {
-      unified: "tool-calls",
-      raw: "tool_calls",
-    }
-    this.emitPart(turn, {
-      type: "finish",
-      finishReason,
-      usage: buildUsage(),
-      providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
-    })
-    const ctrl = this.detachController(turn)
-    try {
-      ctrl?.close()
-    } catch {}
-  }
-
-  private detachController(turn: ActiveTurn): ReadableStreamDefaultController<LanguageModelV3StreamPart> | undefined {
-    return detachTurnController(turn)
+    this.streamReducer.scheduleFlushToolCalls(s, turn)
   }
 
   private createBoundStream(
@@ -2395,478 +2291,16 @@ export class SessionBridgeManager {
     })
   }
 
-  private emitPart(turn: ActiveTurn, part: LanguageModelV3StreamPart): void {
-    emitTurnPart(turn, part)
-  }
-
-  private closeOpenBlocks(turn: ActiveTurn): void {
-    closeOpenTurnBlocks(turn)
-  }
-
   private finishControllerWithError(turn: ActiveTurn, error: Error): void {
     finishTurnControllerWithError(turn, error)
   }
 
   private handleAcpUpdate(s: BridgeSession, update: AcpSessionUpdate): void {
-    const kind = update.sessionUpdate
-    if (kind === "session_info_update" && typeof update.title === "string" && update.title.trim()) {
-      this.persistence.handleSessionInfoTitleUpdate(s, update.title)
-      return
-    }
-
-    if (kind === "usage_update") {
-      if (typeof update.used === "number" && Number.isFinite(update.used) && update.used > 0) {
-        s.lastContextUsed = update.used
-      }
-      if (
-        typeof update.size === "number" &&
-        Number.isFinite(update.size) &&
-        update.size >= MIN_VALID_CONTEXT_LIMIT
-      ) {
-        this.noteModelContextSize(s.lastModelId, update.size)
-      }
-      return
-    }
-
-    const turn = s.activeTurn
-    if (!turn || turn.abortedOnApiError) return
-
-    if (kind === "agent_thought_chunk") {
-      if (turn.suppressUpdatesForSudoCancel) return
-      const text = (update.content as any)?.text
-      if (typeof text !== "string" || text.length === 0) return
-      this.promoteBackgroundNativeTools(s, turn)
-      if (turn.openTextId) {
-        const tid = turn.openTextId
-        turn.openTextId = undefined
-        this.emitPart(turn, {
-          type: "text-end",
-          id: tid,
-          providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
-        })
-      }
-      if (!turn.openReasoningId) {
-        turn.openReasoningId = `r_${++turn.partSeq}`
-        this.emitPart(turn, {
-          type: "reasoning-start",
-          id: turn.openReasoningId,
-          providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
-        })
-      }
-      this.emitPart(turn, {
-        type: "reasoning-delta",
-        id: turn.openReasoningId,
-        delta: text,
-      })
-      if (turn.pendingSteerYield) {
-        this.requestSteerYield(s, turn)
-      }
-      return
-    }
-
-    if (kind === "agent_message_chunk") {
-      const text = (update.content as any)?.text
-      if (typeof text !== "string" || text.length === 0) return
-
-      const streamedErrorBanner = extractStreamedApiErrorBanner(text)
-      if (streamedErrorBanner) {
-        turn.abortedOnApiError = true
-        if (isGlobalBreakerError(streamedErrorBanner)) {
-          // Fatal/auth-level: trip the global breaker and tear the session down.
-          const rec = this.healthStore.tripCircuitBreaker(streamedErrorBanner, "global")
-          s.lastError = rec.reason
-          void this.runStorageRemove(s.sessionID)
-
-          const proc = s.proc
-          const sid = s.acpSessionId
-          s.proc = undefined
-          s.procCwd = undefined
-          s.acpSessionId = undefined
-          s.lastModelId = undefined
-          s.lastModeApplied = undefined
-          s.settlingPrompt = undefined
-          if (proc) {
-            this.workerPool.markIntentionalDispose(proc)
-            if (!proc.isClosed) {
-              if (sid) proc.notifyCancel(sid)
-              proc.killImmediate()
-            }
-          }
-
-          this.finishTurnCleanStop(
-            s,
-            turn,
-            `Antigravity ACP halted immediately after 1st upstream error to prevent retry loops:\n${text.trim()}`,
-            "api_error_halted",
-          )
-        } else {
-          // Model-pool quota: trip only this model's bucket and keep the live
-          // session intact (proc, acpSessionId, and storage all preserved) so
-          // switching to a healthy model in another pool resumes seamlessly.
-          const bucket = quotaBucketForModel(s.lastModelId ?? "")
-          const rec = this.healthStore.tripCircuitBreaker(streamedErrorBanner, bucket)
-          s.lastError = rec.reason
-          if (s.proc && !s.proc.isClosed && s.acpSessionId) {
-            s.proc.notifyCancel(s.acpSessionId)
-          }
-
-          this.finishTurnCleanStop(
-            s,
-            turn,
-            `Antigravity ACP halted this turn on a ${bucket} quota error (60s cooldown for ${bucket} models — other model pools are unaffected, switch models to continue immediately):\n${text.trim()}`,
-            "quota_cooldown",
-          )
-        }
-        this.notifyChanged(s.sessionID)
-        return
-      }
-      if (turn.suppressUpdatesForSudoCancel) return
-
-      if (turn.openReasoningId) {
-        const rid = turn.openReasoningId
-        turn.openReasoningId = undefined
-        this.emitPart(turn, {
-          type: "reasoning-end",
-          id: rid,
-          providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
-        })
-      }
-      this.promoteBackgroundNativeTools(s, turn)
-      if (!turn.openTextId) {
-        turn.openTextId = `t_${++turn.partSeq}`
-        this.emitPart(turn, {
-          type: "text-start",
-          id: turn.openTextId,
-          providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
-        })
-      }
-      this.emitPart(turn, {
-        type: "text-delta",
-        id: turn.openTextId,
-        delta: text,
-      })
-      if (turn.pendingSteerYield) {
-        this.requestSteerYield(s, turn)
-      }
-      return
-    }
-
-    if (kind === "tool_call" || kind === "tool_call_update") {
-      if (turn.suppressUpdatesForSudoCancel) return
-      const callId = String(update.toolCallId ?? "")
-      if (!callId || turn.relayedUpdateIds.has(callId)) return
-
-      const status = String(update.status ?? "")
-      const deferredSudo = turn.deferredSudoCommands?.get(callId)
-      if (deferredSudo) {
-        if (update.rawInput !== undefined || update.args !== undefined) {
-          deferredSudo.rawInput = update.rawInput ?? update.args
-        }
-        if (isTerminalToolStatus(status)) {
-          turn.deferredSudoCommands?.delete(callId)
-          this.emitNativeToolCall(turn, callId, deferredSudo.displayName, deferredSudo.rawInput)
-          const isError = status !== "completed"
-          const resultPayload = extractToolContentText(update)
-          this.emitPart(turn, {
-            type: "tool-result",
-            toolCallId: callId,
-            toolName: deferredSudo.displayName,
-            result: (resultPayload ?? { status }) as any,
-            isError,
-            providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
-          })
-          if (turn.pendingSteerYield) {
-            this.requestSteerYield(s, turn)
-          }
-        } else if (status) {
-          deferredSudo.status = status
-        }
-        return
-      }
-
-      const deferredAsk = turn.deferredAskQuestions?.get(callId)
-      if (deferredAsk) {
-        if (isTerminalToolStatus(status)) {
-          turn.deferredAskQuestions?.delete(callId)
-          this.emitNativeToolCall(turn, callId, deferredAsk.displayName, deferredAsk.rawInput)
-          const isError = status !== "completed"
-          const resultPayload = extractToolContentText(update)
-          this.emitPart(turn, {
-            type: "tool-result",
-            toolCallId: callId,
-            toolName: deferredAsk.displayName,
-            result: (resultPayload ?? { status }) as any,
-            isError,
-            providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
-          })
-          if (turn.pendingSteerYield) {
-            this.requestSteerYield(s, turn)
-          }
-        } else if (status) {
-          deferredAsk.status = status
-        }
-        return
-      }
-
-      const deferredWrapper = turn.deferredMcpWrappers?.get(callId)
-      if (deferredWrapper) {
-        const nextRawInput = update.rawInput ?? update.args ?? deferredWrapper.rawInput
-        deferredWrapper.rawInput = nextRawInput
-        if (isRelayedOcToolCall(deferredWrapper.name, nextRawInput)) {
-          turn.deferredMcpWrappers?.delete(callId)
-          turn.relayedUpdateIds.add(callId)
-          return
-        }
-        const resolvedServer = extractMcpWrapperServerName(nextRawInput)
-        if (resolvedServer !== undefined) {
-          // Confirmed non-"oc" MCP server: promote to normal native tool card.
-          turn.deferredMcpWrappers?.delete(callId)
-          this.emitNativeToolCall(turn, callId, deferredWrapper.displayName, nextRawInput)
-          if (isTerminalToolStatus(status)) {
-            const isError = status !== "completed"
-            const resultPayload = extractToolContentText(update)
-            this.emitPart(turn, {
-              type: "tool-result",
-              toolCallId: callId,
-              toolName: deferredWrapper.displayName,
-              result: (resultPayload ?? { status }) as any,
-              isError,
-              providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
-            })
-            if (turn.pendingSteerYield) {
-              this.requestSteerYield(s, turn)
-            }
-          } else {
-            turn.activeNativeTools.set(callId, deferredWrapper.displayName)
-          }
-          return
-        }
-        if (isTerminalToolStatus(status)) {
-          turn.deferredMcpWrappers?.delete(callId)
-          // Never resolved to "oc": emit completed native wrapper tool.
-          this.emitNativeToolCall(turn, callId, deferredWrapper.displayName, nextRawInput)
-          const isError = status !== "completed"
-          const resultPayload = extractToolContentText(update)
-          this.emitPart(turn, {
-            type: "tool-result",
-            toolCallId: callId,
-            toolName: deferredWrapper.displayName,
-            result: (resultPayload ?? { status }) as any,
-            isError,
-            providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
-          })
-          if (turn.pendingSteerYield) {
-            this.requestSteerYield(s, turn)
-          }
-        } else if (status) {
-          deferredWrapper.status = status
-        }
-        return
-      }
-
-      // OpenCode requires the result to use the name emitted on the call.
-      let displayName = turn.activeNativeTools.get(callId) ?? turn.backgroundNativeTools?.get(callId)
-      if (displayName === undefined) {
-        const name = String(update.name ?? update.kind ?? "tool")
-        const rawInput = update.rawInput ?? update.args ?? {}
-        // Relayed MCP calls (both eager `mcp_oc_*` and `agy` v1.5+ lazy
-        // `call_mcp_tool` / `list_resources` / `read_resource` targeting `"oc"`)
-        // already have their own OpenCode tool parts and must never enter
-        // `activeNativeTools` (which would deadlock `tryFlushToolCalls`).
-        if (isRelayedOcToolCall(name, rawInput)) {
-          turn.relayedUpdateIds.add(callId)
-          return
-        }
-        if (kind !== "tool_call") return
-
-        // If a lazy MCP wrapper arrives before its `ServerName` arg is populated,
-        // defer it out of `activeNativeTools` until the target server is known so
-        // it can never deadlock an incoming `"oc"` MCP relay callback.
-        const baseName = name.startsWith("acp_") ? name.slice(4) : name
-        if (
-          LAZY_MCP_WRAPPER_TOOLS.has(baseName) &&
-          extractMcpWrapperServerName(rawInput) === undefined &&
-          !isTerminalToolStatus(status)
-        ) {
-          turn.deferredMcpWrappers?.set(callId, {
-            name,
-            displayName: `acp_${name}`,
-            status,
-            rawInput,
-          })
-          return
-        }
-
-        // Defer non-terminal `ask_question` tool calls: either ACP follows up
-        // with `elicitation/create` (relayed to OpenCode's native `question`
-        // widget) or falls back to chat (`status: "pending"` + formatted text +
-        // `end_turn`, settled on the next user turn). Deferring avoids both
-        // duplicate tool cards and spurious "ACP did not report a final status"
-        // errors at `end_turn` while still surfacing genuine errors.
-        if (name === "ask_question" && !isTerminalToolStatus(status)) {
-          turn.deferredAskQuestions?.set(callId, {
-            displayName: `acp_${name}`,
-            status,
-            rawInput,
-          })
-          return
-        }
-
-        // Defer non-terminal interactive `sudo` shell tool calls when OpenChamber's
-        // secret card is available: if `session/request_permission` follows, the
-        // call is seamlessly replaced by `openchamber_secret` with zero duplicate
-        // `acp_run_command` card; if sandboxed mode fails directly without asking
-        // permission, the terminal failure update emits the native card as usual.
-        if (
-          !isTerminalToolStatus(status) &&
-          mapAgyToolToOpenCodePermissionAction(name, update.kind) === "shell" &&
-          this.canRedirectSudoToSecret(s) !== undefined &&
-          parseSudoSecretCommand(rawInput) !== undefined
-        ) {
-          turn.deferredSudoCommands?.set(callId, {
-            displayName: `acp_${name}`,
-            status,
-            rawInput,
-          })
-          return
-        }
-
-        displayName = `acp_${name}`
-        turn.activeNativeTools.set(callId, displayName)
-        this.emitNativeToolCall(turn, callId, displayName, rawInput)
-      }
-
-      if (isTerminalToolStatus(status)) {
-        turn.activeNativeTools.delete(callId)
-        turn.backgroundNativeTools?.delete(callId)
-        const isError = status !== "completed"
-        const resultPayload = extractToolContentText(update)
-        this.emitPart(turn, {
-          type: "tool-result",
-          toolCallId: callId,
-          toolName: displayName,
-          result: (resultPayload ?? { status }) as any,
-          isError,
-          providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
-        })
-
-        // Once all active native tools finish, either flush pending relayed MCP
-        // calls or yield immediately if a user steer was waiting on this step.
-        if (turn.activeNativeTools.size === 0) {
-          if (turn.pendingMcpCalls.size > 0) {
-            this.tryFlushToolCalls(s, turn)
-          } else if (turn.pendingSteerYield) {
-            this.requestSteerYield(s, turn)
-          }
-        }
-      }
-    }
-  }
-
-  private emitNativeToolCall(
-    turn: ActiveTurn,
-    callId: string,
-    displayName: string,
-    rawInput: unknown,
-  ): void {
-    emitNativeToolCallParts(turn, callId, displayName, rawInput)
-  }
-
-  /**
-   * When the model resumes streaming (`agent_thought_chunk` or `agent_message_chunk`),
-   * any native tool call still open from an earlier step has transitioned to running
-   * asynchronously in the background (e.g. `run_command` past `WaitMsBeforeAsync`,
-   * `IsDaemon`, `invoke_subagent`, `run_workflow`, `schedule`). Move it out of
-   * `activeNativeTools` so it no longer blocks Option B steer yields or relayed MCP
-   * flushes, while still tracking it for completion or clean turn-stop closure.
-   */
-  private promoteBackgroundNativeTools(s: BridgeSession, turn: ActiveTurn): void {
-    if (turn.activeNativeTools.size === 0) return
-    for (const [callId, displayName] of turn.activeNativeTools) {
-      turn.backgroundNativeTools?.set(callId, displayName)
-    }
-    turn.activeNativeTools.clear()
-    if (turn.pendingMcpCalls.size > 0) {
-      this.tryFlushToolCalls(s, turn)
-    }
-  }
-
-  private finishBackgroundNativeTools(
-    turn: ActiveTurn,
-    message = "Tool continued running in background after this turn ended.",
-  ): void {
-    finishBackgroundNativeToolParts(turn, message)
-  }
-
-  private finishUnconfirmedNativeTools(turn: ActiveTurn): void {
-    finishUnconfirmedNativeToolParts(turn)
+    this.streamReducer.handleAcpUpdate(s, update)
   }
 
   private finalizeTurnStop(s: BridgeSession, turn: ActiveTurn): void {
-    abortAndClearTurnPendingState(turn, "Turn ended before OpenCode tool dispatch.", {
-      preserveDeferredForStop: true,
-    })
-
-    this.closeOpenBlocks(turn)
-
-    if (turn.deferredSudoCommands) {
-      for (const [callId, entry] of turn.deferredSudoCommands) {
-        this.emitNativeToolCall(turn, callId, entry.displayName, entry.rawInput)
-        turn.activeNativeTools.set(callId, entry.displayName)
-      }
-      turn.deferredSudoCommands.clear()
-    }
-
-    // `ask_question` in chat-fallback mode intentionally transitions to
-    // `status: "pending"`, emits formatted choices in `agent_message_chunk`,
-    // and ends the turn waiting for the user's next message. Only escalate a
-    // deferred `ask_question` as unknown if it never even reached `pending`.
-    if (turn.deferredAskQuestions) {
-      for (const [callId, entry] of turn.deferredAskQuestions) {
-        if (entry.status !== "pending") {
-          this.emitNativeToolCall(turn, callId, entry.displayName, entry.rawInput)
-          turn.activeNativeTools.set(callId, entry.displayName)
-        }
-      }
-      turn.deferredAskQuestions.clear()
-    }
-
-    this.finishUnconfirmedNativeTools(turn)
-
-    const stopReason = turn.promptResult?.stopReason
-    if (
-      turn.committedAssistantCountOnStop !== undefined &&
-      turn.partSeq > 0 &&
-      stopReason !== "steer_yield" &&
-      s.acpSessionId
-    ) {
-      const nextCommitted = Math.max(
-        s.lastSeenAcpAssistantCount ?? 0,
-        turn.committedAssistantCountOnStop,
-      )
-      void this.persistence.persistCommittedTurnCount(s, nextCommitted)
-    }
-    const unified: LanguageModelV3FinishReason["unified"] =
-      stopReason === "max_tokens" ? "length" : "stop"
-
-    this.emitPart(turn, {
-      type: "finish",
-      finishReason: { unified, raw: stopReason ?? "end_turn" },
-      usage: buildUsage(turn.promptResult?.usage, s.lastContextUsed),
-      providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
-    })
-
-    const ctrl = this.detachController(turn)
-    try {
-      ctrl?.close()
-    } catch {}
-    if (s.activeTurn === turn) {
-      s.activeTurn = undefined
-    }
-    if (s.proc && !s.proc.isClosed && s.acpSessionId) {
-      void this.markSessionIdle(s.sessionID)
-    }
-    this.notifyChanged(s.sessionID)
+    this.streamReducer.finalizeTurnStop(s, turn)
   }
 
   private handleTurnApiError(
@@ -2877,44 +2311,13 @@ export class SessionBridgeManager {
     modelID: string,
     errorMessage: string,
   ): void {
-    turn.abortedOnApiError = true
-    if (isGlobalBreakerError(errorMessage)) {
-      const rec = this.healthStore.tripCircuitBreaker(errorMessage, "global")
-      s.lastError = rec.reason
-      void this.runStorageRemove(s.sessionID)
-      this.workerPool.markIntentionalDispose(proc)
-      if (s.proc === proc) {
-        s.proc = undefined
-        s.procCwd = undefined
-        s.acpSessionId = undefined
-      }
-      s.lastModelId = undefined
-      s.lastModeApplied = undefined
-      s.settlingPrompt = undefined
-      proc.killImmediate()
-      this.finishTurnCleanStop(
-        s,
-        turn,
-        `Antigravity ACP halted immediately after upstream API error to prevent retry loops:\n${errorMessage}`,
-        "api_error_halted",
-      )
-    } else {
-      const rec = this.healthStore.tripCircuitBreaker(
-        errorMessage,
-        quotaBucketForModel(s.lastModelId ?? modelID),
-      )
-      s.lastError = rec.reason
-      if (!proc.isClosed) {
-        proc.notifyCancel(acpSessionId)
-      }
-      this.finishTurnCleanStop(
-        s,
-        turn,
-        `Antigravity ACP halted this turn on a quota error (60s cooldown for this model pool — other pools are unaffected, switch models to continue immediately):\n${errorMessage}`,
-        "quota_cooldown",
-      )
-    }
-    this.notifyChanged(s.sessionID)
+    this.streamReducer.haltTurnOnUpstreamApiError(s, turn, {
+      bannerOrMessage: errorMessage,
+      displayMessage: errorMessage,
+      proc,
+      acpSessionId,
+      fallbackModelId: modelID,
+    })
   }
 
   private createImmediateTextStream(
