@@ -92,6 +92,11 @@ import {
   type RevertCheckpoint,
 } from "./session-persistence.js"
 import {
+  AcpSessionLifecycleCoordinator,
+  PluginDisposedError,
+  StaleAcpStartError,
+} from "./session-lifecycle.js"
+import {
   abortAndClearTurnPendingState,
   createActiveTurn,
   createImmediateLocalStatusStream,
@@ -137,26 +142,6 @@ export {
   type AcpMode,
   type QuotaBucket,
   type RevertCheckpoint,
-}
-
-class PluginDisposedError extends Error {
-  constructor() {
-    super("Antigravity ACP plugin instance was disposed")
-    this.name = "PluginDisposedError"
-  }
-}
-
-/**
- * Thrown when an in-flight `ensureAcpSession` start is invalidated by a
- * concurrent `setCodeMode()` / `resetSession()` (mode flip or generation bump).
- * The stale proc is disposed without being installed; the caller retries once
- * with the current mode.
- */
-class StaleAcpStartError extends Error {
-  constructor() {
-    super("ACP session start superseded by a mode change; retrying")
-    this.name = "StaleAcpStartError"
-  }
 }
 
 const MAX_PROMOTED_MESSAGE_IDS = 200
@@ -267,19 +252,6 @@ export const MAX_COLD_SESSIONS = 128
  */
 const SETTLING_PROMPT_TIMEOUT_MS = 2000
 
-/**
- * Signature of the MCP tool set that `agy acp` actually sees for a session
- * (`tools/list` is fetched once at session/new and cached per acpSessionId).
- * Pure ACP is a constant; Code Mode fingerprints the live snapshot so a
- * warmed empty-list session or a mid-session tool change is detectable.
- */
-function acpToolsSignatureFor(s: BridgeSession): string {
-  if (!s.codeModeEnabled) return "pure"
-  const snap = s.contextSnapshot
-  if (!snap) return "code:__missing__"
-  return `code:${snap.toolSignature}`
-}
-
 export class SessionBridgeManager {
   readonly mcpRelay: McpRelayServer
   private readonly healthStore: CatalogAndHealthStore
@@ -288,6 +260,7 @@ export class SessionBridgeManager {
   private readonly workerPool: AcpWorkerPool<BridgeSession>
   private readonly interactions: SessionInteractionController<BridgeSession>
   private readonly streamReducer: AcpUpdateStreamReducer<BridgeSession>
+  private readonly lifecycle: AcpSessionLifecycleCoordinator<BridgeSession>
   private sessions = new Map<string, BridgeSession>()
   private onStateChanged?: (sessionID: string) => void
   private createProcFn: (options: AcpProcessOptions) => AcpProcess
@@ -459,6 +432,60 @@ export class SessionBridgeManager {
       onSessionStateChanged: (sessionID) => this.notifyChanged(sessionID),
       onAfterIdleEvict: () => this.pruneColdSessions(),
       isDisposed: () => this.disposed,
+    })
+    this.lifecycle = new AcpSessionLifecycleCoordinator<BridgeSession>({
+      defaultCwd,
+      promptInactivityTimeoutMs: this.promptInactivityTimeoutMs,
+      settlingPromptTimeoutMs: SETTLING_PROMPT_TIMEOUT_MS,
+      isDisposed: () => this.disposed,
+      getSession: (sessionID) => this.sessions.get(sessionID),
+      fetchHostSessionMetadata: async (sessionID) => {
+        const rawInfo = await Effect.runPromise(
+          this.ctx.session.get({ sessionID: sessionID as any }),
+        )
+        const info = (rawInfo as any)?.data ?? rawInfo
+        if (!info || typeof info !== "object") return undefined
+        return {
+          directory: info?.location?.directory ?? info?.directory,
+          hasParentID: "parentID" in info,
+          parentID: info?.parentID,
+          agent: info?.agent,
+          permissions: Array.isArray(info?.permissions) ? info.permissions : undefined,
+          forkSessionID: info?.fork?.sessionID,
+        }
+      },
+      ensureMcpServerForSession: async (sessionID) => {
+        await this.mcpRelay.start()
+        return {
+          type: "http" as const,
+          name: "oc",
+          url: this.mcpRelay.urlForSession(sessionID),
+          headers: this.mcpRelay.authHeaders(),
+        }
+      },
+      claimWarmSpare: (owner, cwd, canClaim) =>
+        this.workerPool.claimWarmSpare(owner, cwd, canClaim),
+      createProc: (opts) => this.createProcFn(opts),
+      registerProc: (proc) => this.workerPool.registerProc(proc),
+      markIntentionalDispose: (proc) => this.workerPool.markIntentionalDispose(proc),
+      unregisterProc: (proc) => this.workerPool.unregisterProc(proc),
+      isIntentionallyDisposed: (proc) => this.workerPool.isIntentionallyDisposed(proc),
+      clearIdleTracking: (sessionID) => this.clearIdleTracking(sessionID),
+      handleSessionUpdate: (owner, update) => this.handleAcpUpdate(owner, update),
+      handlePermissionRequest: (owner, params) => this.handlePermissionRequest(owner, params),
+      handleElicitationCreate: (owner, params) => this.handleElicitationCreate(owner, params),
+      handleInterrupt: (sessionID, reason) => this.handleInterrupt(sessionID, reason),
+      resolveWireAcpMode: (s, explicitAgent) => this.resolveWireAcpMode(s, explicitAgent),
+      getModels: () => this.healthStore.getModels(),
+      adoptLiveSessionModels: (res) =>
+        this.healthStore.adoptLiveSessionModels(res, this.disposed),
+      getStoredSessionId: (sessionID) => this.runStorageGet(sessionID),
+      setStoredSessionId: (sessionID, acpSessionId) =>
+        this.runStorageSet(sessionID, acpSessionId),
+      removeStoredSessionId: (sessionID) => this.runStorageRemove(sessionID),
+      loadCheckpoints: (s) => this.persistence.loadCheckpoints(s),
+      clearCheckpoints: (s, opts) => this.persistence.clearCheckpoints(s, opts),
+      notifySessionChanged: (sessionID) => this.notifyChanged(sessionID),
     })
     this.healthStore = new CatalogAndHealthStore({
       ctx,
@@ -1107,7 +1134,7 @@ export class SessionBridgeManager {
     this.healthStore.noteModelContextSize(modelID, size, this.disposed)
   }
 
-  private async promptWithLockRecovery(
+  private promptWithLockRecovery(
     s: BridgeSession,
     turn: ActiveTurn,
     proc: AcpProcess,
@@ -1120,101 +1147,14 @@ export class SessionBridgeManager {
       readonly promptHistory: LanguageModelV3Prompt
     },
   ): Promise<AcpPromptResult> {
-    try {
-      return await proc.prompt(initialSessionId, initialBlocks)
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      if (!isRecoverableConversationLockError(msg)) throw err
-      if (
-        this.disposed ||
-        turn.interrupted ||
-        turn.abortedOnApiError ||
-        s.activeTurn !== turn ||
-        proc.isClosed
-      ) {
-        throw err
-      }
-
-      const canRetryTransparently =
-        !turn.recoveredFromLock &&
-        turn.partSeq === 0 &&
-        !turn.openTextId &&
-        !turn.openReasoningId &&
-        turn.pendingMcpCalls.size === 0 &&
-        turn.activeNativeTools.size === 0 &&
-        (turn.backgroundNativeTools?.size ?? 0) === 0
-
-      await proc.closeSession(initialSessionId).catch(() => {})
-      await this.persistence.loadCheckpoints(s)
-      await this.persistence.clearCheckpoints(s)
-
-      if (!canRetryTransparently) {
-        if (s.acpSessionId === initialSessionId) {
-          s.acpSessionId = undefined
-          s.acpToolsSignature = undefined
-          s.lastModelId = undefined
-          s.lastModeApplied = undefined
-        }
-        s.pendingFreshHandoff = true
-        await this.runStorageRemove(s.sessionID)
-        throw err
-      }
-
-      turn.recoveredFromLock = true
-      let mcpServers: Array<{
-        readonly type: "http"
-        readonly name: string
-        readonly url: string
-        readonly headers?: ReadonlyArray<{ readonly name: string; readonly value: string }>
-      }> = []
-      if (s.codeModeEnabled) {
-        await this.mcpRelay.start()
-        mcpServers = [
-          {
-            type: "http" as const,
-            name: "oc",
-            url: this.mcpRelay.urlForSession(s.sessionID),
-            headers: this.mcpRelay.authHeaders(),
-          },
-        ]
-      }
-
-      const fresh = await proc.newSession({ cwd: s.cwd, mcpServers })
-      if (!fresh?.sessionId) throw err
-      const freshSid = String(fresh.sessionId)
-      s.acpSessionId = freshSid
-      s.acpToolsSignature = acpToolsSignatureFor(s)
-      s.lastModelId = undefined
-      s.lastModeApplied = undefined
-      await this.runStorageSet(s.sessionID, freshSid)
-
-      const wireMode = this.resolveWireAcpMode(s, ctx.agentHeader)
-      await proc.setMode(freshSid, wireMode).catch(() => {})
-      s.lastModeApplied = wireMode
-
-      const target = resolveAcpModelTarget(this.healthStore.getModels(), ctx.modelID, ctx.variant)
-      try {
-        await proc.setModel(freshSid, target.acpModelId)
-        s.lastModelId = target.acpModelId
-      } catch {
-        try {
-          await proc.setConfigOption(freshSid, "model", target.baseModelId)
-          if (target.thoughtLevel) {
-            await proc.setConfigOption(freshSid, "thought_level", target.thoughtLevel)
-          }
-          s.lastModelId = target.acpModelId
-        } catch {}
-      }
-
-      const nonSystemTurns = ctx.promptHistory.filter((m) => m.role !== "system").length
-      const retryBlocks =
-        nonSystemTurns > 1
-          ? buildTextOnlyHandoffPromptBlocks(ctx.promptHistory, { maxChars: 16_000 })
-          : initialBlocks
-
-      this.notifyChanged(s.sessionID)
-      return await proc.prompt(freshSid, retryBlocks)
-    }
+    return this.lifecycle.promptWithLockRecovery(
+      s,
+      turn,
+      proc,
+      initialSessionId,
+      initialBlocks,
+      ctx,
+    )
   }
 
   getActiveCooldowns(
@@ -1314,78 +1254,7 @@ export class SessionBridgeManager {
   }
 
   async resetSession(sessionID: string): Promise<SessionPublicState> {
-    const s = this.sessions.get(sessionID)
-    if (s) {
-      // Publish a completion barrier BEFORE doing anything async: joiners in
-      // ensureAcpSession (and its stale-start retry) await this lock, so a
-      // replacement session never reads storage or spawns until our cleanup —
-      // including runStorageRemove below — has fully finished.
-      let releaseReset!: () => void
-      const resetGate = new Promise<void>((r) => {
-        releaseReset = r
-      })
-      const prevReset = s.resetLock
-      s.resetLock = resetGate
-      // A torn-down session is idle-tracked no longer; drop it so stale
-      // entries can't inflate the cap or get evicted later.
-      this.clearIdleTracking(sessionID)
-      try {
-        if (prevReset) {
-          try {
-            await prevReset
-          } catch {}
-        }
-        // Invalidate any in-flight ensureAcpSession start, then wait for it to
-        // settle so it cannot install a stale proc after we clean up.
-        // Note: a foreground turn already awaiting ensureAcpSession transparently
-        // retries after this reset and installs with the current mode (seamless
-        // setCodeMode handoff) — that post-reset install is by design. Background
-        // warms never retry, so a user reset during a pure warm stays torn down.
-        s.startGeneration++
-        const inFlight = s.startLock
-        if (inFlight) {
-          try {
-            await inFlight
-          } catch {}
-        }
-        await this.handleInterrupt(sessionID, "Session reset by user")
-        if (s.proc) {
-          const proc = s.proc
-          const acpSid = s.acpSessionId
-          this.workerPool.markIntentionalDispose(proc)
-          s.proc = undefined
-          s.procCwd = undefined
-          s.acpSessionId = undefined
-          if (acpSid) await proc.closeSession(acpSid)
-          await proc.dispose()
-        }
-        s.acpSessionId = undefined
-        s.acpToolsSignature = undefined
-        s.procUsedForTurn = undefined
-        s.lastModelId = undefined
-        s.lastModeApplied = undefined
-        s.lastError = null
-        s.pendingFreshHandoff = undefined
-        s.settlingPrompt = undefined
-        s.lastContextUsed = undefined
-        s.titleSeq = (s.titleSeq ?? 0) + 1
-        s.lastTitleSent = undefined
-        s.revertStaged = undefined
-        s.pendingRevertSync = undefined
-        s.lastSeenAcpAssistantCount = undefined
-        s.turnCountLoaded = true
-        s.pendingInboxItems?.clear()
-        s.promotedMessageIds?.clear()
-        this.clearIdleTracking(sessionID)
-        await this.persistence.loadCheckpoints(s)
-        await this.persistence.clearCheckpoints(s, { cleanLeafIds: true })
-        await this.runStorageRemove(sessionID)
-      } finally {
-        if (s.resetLock === resetGate) s.resetLock = undefined
-        releaseReset()
-      }
-    }
-    this.notifyChanged(sessionID)
+    await this.lifecycle.resetSession(this.sessions.get(sessionID), sessionID)
     return this.getState(sessionID)
   }
 
@@ -1425,87 +1294,7 @@ export class SessionBridgeManager {
    * and error recovery.
    */
   async softResetForHandoff(sessionID: string): Promise<SessionPublicState> {
-    const s = this.sessions.get(sessionID)
-    if (s) {
-      let releaseReset!: () => void
-      const resetGate = new Promise<void>((r) => {
-        releaseReset = r
-      })
-      const prevReset = s.resetLock
-      s.resetLock = resetGate
-      this.clearIdleTracking(sessionID)
-      try {
-        if (prevReset) {
-          try {
-            await prevReset
-          } catch {}
-        }
-        s.startGeneration++
-        const inFlight = s.startLock
-        if (inFlight) {
-          try {
-            await inFlight
-          } catch {}
-        }
-        await this.handleInterrupt(sessionID, "Session reset for handoff")
-        const settling = s.settlingPrompt
-        if (settling) {
-          let settleTimer: ReturnType<typeof setTimeout> | undefined
-          const hung = await Promise.race([
-            settling.then(
-              () => false,
-              () => false,
-            ),
-            new Promise<true>((resolve) => {
-              settleTimer = setTimeout(() => resolve(true), SETTLING_PROMPT_TIMEOUT_MS)
-            }),
-          ])
-          if (settleTimer) clearTimeout(settleTimer)
-          if (hung) {
-            const wedged = s.proc
-            if (wedged && !wedged.isClosed) {
-              this.workerPool.markIntentionalDispose(wedged)
-              try {
-                await wedged.dispose()
-              } catch {}
-            } else if (wedged) {
-              this.workerPool.unregisterProc(wedged)
-            }
-            s.proc = undefined
-            s.procCwd = undefined
-            s.acpSessionId = undefined
-            if (s.settlingPrompt === settling) s.settlingPrompt = undefined
-          }
-        }
-        if (s.proc && !s.proc.isClosed && s.acpSessionId) {
-          try {
-            await s.proc.closeSession(s.acpSessionId)
-          } catch {}
-        }
-        s.acpSessionId = undefined
-        s.acpToolsSignature = undefined
-        s.procUsedForTurn = undefined
-        s.lastModelId = undefined
-        s.lastModeApplied = undefined
-        s.lastError = null
-        s.pendingFreshHandoff = undefined
-        s.settlingPrompt = undefined
-        s.lastContextUsed = undefined
-        s.titleSeq = (s.titleSeq ?? 0) + 1
-        s.lastTitleSent = undefined
-        s.lastSeenAcpAssistantCount = undefined
-        s.turnCountLoaded = true
-        s.pendingInboxItems?.clear()
-        this.clearIdleTracking(sessionID)
-        await this.persistence.loadCheckpoints(s)
-        await this.persistence.clearCheckpoints(s, { cleanLeafIds: true })
-        await this.runStorageRemove(sessionID)
-      } finally {
-        if (s.resetLock === resetGate) s.resetLock = undefined
-        releaseReset!()
-      }
-    }
-    this.notifyChanged(sessionID)
+    await this.lifecycle.softResetForHandoff(this.sessions.get(sessionID), sessionID)
     return this.getState(sessionID)
   }
 
@@ -1640,355 +1429,11 @@ export class SessionBridgeManager {
     s.revertStaged = false
   }
 
-  private async ensureAcpSession(
+  private ensureAcpSession(
     s: BridgeSession,
     opts?: { readonly retryOnStale?: boolean; readonly markFreshHandoff?: boolean },
   ): Promise<{ proc: AcpProcess; acpSessionId: string; freshSession: boolean }> {
-    if (this.disposed) throw new PluginDisposedError()
-    // Join in-flight work instead of fanning out: every waiter that survives a
-    // superseded lock re-reads state, so only one spawner ever exists and no
-    // orphan procs are left behind. Each continue follows a settled await, so
-    // the loop always terminates (return or single-spawner break).
-    for (;;) {
-      if (this.disposed) throw new PluginDisposedError()
-      // A reset in progress tears down proc + storage; wait for its completion
-      // barrier before reading storage or spawning a replacement.
-      const reset = s.resetLock
-      if (reset) {
-        try {
-          await reset
-        } catch {}
-        continue
-      }
-      const lock = s.startLock
-      if (lock) {
-        try {
-          await lock
-        } catch (err) {
-          if (!(err instanceof StaleAcpStartError)) throw err
-        }
-        continue
-      }
-      if (s.proc && !s.proc.isClosed && s.acpSessionId) {
-        const cwdChanged = Boolean(s.procCwd && s.procCwd !== s.cwd)
-        const toolsChanged =
-          s.acpToolsSignature !== undefined && s.acpToolsSignature !== acpToolsSignatureFor(s)
-        if (!cwdChanged && !toolsChanged) {
-          return { proc: s.proc, acpSessionId: s.acpSessionId, freshSession: false }
-        }
-      }
-      break
-    }
-    if (this.disposed) throw new PluginDisposedError()
-
-    // Capture the mode/generation up front: a concurrent setCodeMode() /
-    // resetSession() invalidates this start before it installs s.proc.
-    const startCodeMode = s.codeModeEnabled
-    const startGeneration = s.startGeneration
-    // Re-checked after every await below: an invalidation landing mid-start
-    // must abort before any further side effects (spawn, storage read, resume,
-    // session/new), not just before install.
-    const throwIfStale = () => {
-      if (s.startGeneration !== startGeneration || s.codeModeEnabled !== startCodeMode) {
-        throw new StaleAcpStartError()
-      }
-    }
-    let freshSession = false
-    // Boxed so the adoption below survives analysis: assignments made inside
-    // the start closure are invisible to outer control-flow narrowing, which
-    // would otherwise shrink a plain `let` to its `undefined` initializer.
-    const adoption: { winner?: { proc: AcpProcess; acpSessionId: string } } = {}
-    const startPromise = (async () => {
-      try {
-        const rawInfo = await Effect.runPromise(
-          this.ctx.session.get({ sessionID: s.sessionID as any }),
-        )
-        const info = (rawInfo as any)?.data ?? rawInfo
-        const dir = info?.location?.directory ?? info?.directory
-        if (typeof dir === "string" && dir.length > 0) {
-          s.cwd = dir
-        }
-        const parentID = info?.parentID
-        if (typeof parentID === "string" && parentID.length > 0) {
-          s.isSubagent = true
-        } else if (info && typeof info === "object" && "parentID" in info) {
-          s.isSubagent = false
-        }
-        const agent = info?.agent
-        if (typeof agent === "string" && agent.length > 0 && !s.selectedAgent) {
-          s.selectedAgent = agent
-        }
-        const permissions = info?.permissions
-        if (Array.isArray(permissions)) {
-          s.sessionPermissions = permissions
-        }
-        const forkParent = info?.fork?.sessionID
-        if (typeof forkParent === "string" && forkParent.length > 0 && !s.forkParentSessionID) {
-          s.forkParentSessionID = forkParent
-        }
-      } catch {}
-
-      if (this.disposed) throw new PluginDisposedError()
-      throwIfStale()
-
-      let skipResumeForRefresh = false
-      // If `session.moved` updated `s.cwd` (including mid-turn via worktree move),
-      // tear down the old-cwd proc inside `startLock` so `agy acp` respawns in the new root.
-      if (s.proc && s.procCwd && s.procCwd !== s.cwd) {
-        const oldProc = s.proc
-        const oldSid = s.acpSessionId
-        this.workerPool.markIntentionalDispose(oldProc)
-        s.proc = undefined
-        s.procCwd = undefined
-        s.acpSessionId = undefined
-        s.acpToolsSignature = undefined
-        s.lastModelId = undefined
-        s.lastModeApplied = undefined
-        s.lastContextUsed = undefined
-        if (!oldProc.isClosed && oldSid) {
-          await oldProc.closeSession(oldSid).catch(() => {})
-        }
-        await oldProc.dispose().catch(() => {})
-        await this.persistence.loadCheckpoints(s)
-        await this.persistence.clearCheckpoints(s, { cleanLeafIds: true })
-        await this.runStorageRemove(s.sessionID)
-        skipResumeForRefresh = true
-        throwIfStale()
-      } else if (
-        s.proc &&
-        !s.proc.isClosed &&
-        s.acpSessionId &&
-        s.acpToolsSignature !== undefined &&
-        s.acpToolsSignature !== acpToolsSignatureFor(s)
-      ) {
-        // `agy acp` caches `tools/list` per acpSessionId: close the stale session
-        // and create a fresh one on the SAME live proc inside `startLock`.
-        const staleId = s.acpSessionId
-        s.acpSessionId = undefined
-        s.acpToolsSignature = undefined
-        s.lastModelId = undefined
-        s.lastModeApplied = undefined
-        s.lastContextUsed = undefined
-        await s.proc.closeSession(staleId).catch(() => {})
-        await this.persistence.loadCheckpoints(s)
-        await this.persistence.clearCheckpoints(s, { cleanLeafIds: true })
-        skipResumeForRefresh = true
-        throwIfStale()
-      }
-
-      const codeModeEnabled = s.codeModeEnabled
-      let relayUrl = ""
-      if (codeModeEnabled) {
-        await this.mcpRelay.start()
-        if (this.disposed) throw new PluginDisposedError()
-        relayUrl = this.mcpRelay.urlForSession(s.sessionID)
-      }
-      if (this.disposed) throw new PluginDisposedError()
-      throwIfStale()
-
-      let disposedByBridge = false
-      // Reuse the session's live proc when it survived a soft handoff reset
-      // (no respawn/re-auth: MCP servers attach per session/new). Otherwise
-      // claim a pre-warmed spare when it matches this session's cwd (already
-      // initialize()d + authenticate()d, mode-agnostic). Otherwise spawn fresh.
-      let proc: AcpProcess
-      let claimedSpare = false
-      let reusedLiveProc = false
-      if (s.proc && !s.proc.isClosed) {
-        proc = s.proc
-        reusedLiveProc = true
-      } else {
-        const claimed = await this.workerPool.claimWarmSpare(
-          s,
-          s.cwd,
-          () =>
-            !this.disposed &&
-            s.startGeneration === startGeneration &&
-            s.codeModeEnabled === startCodeMode,
-        )
-        if (this.disposed) throw new PluginDisposedError()
-        throwIfStale()
-        if (claimed) {
-          proc = claimed
-          claimedSpare = true
-        } else {
-          proc = this.createProcFn({
-            cwd: s.cwd,
-            dangerouslySkipPermissions: false,
-            promptInactivityTimeoutMs: this.promptInactivityTimeoutMs,
-            onUpdate: (_sid, update) => this.handleAcpUpdate(s, update),
-            onPermissionRequest: (params) => this.handlePermissionRequest(s, params),
-            onElicitationCreate: (params) => this.handleElicitationCreate(s, params),
-            onExit: (code, signal, tail) => {
-              this.handleProcExit(s, proc, code, signal, tail, disposedByBridge)
-            },
-          })
-        }
-      }
-      this.workerPool.registerProc(proc)
-
-      try {
-        if (!claimedSpare && !reusedLiveProc) {
-          await proc.initialize()
-          if (this.disposed) throw new PluginDisposedError()
-          // Explicit ACP auth: gemini-api-key when GEMINI_API_KEY is set,
-          // else ANTIGRAVITY_ACP_AUTH_METHOD override, else oauth-personal.
-          // Benign already-authenticated errors are ignored so cached/env auth works.
-          try {
-            await proc.authenticate()
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err)
-            if (!/already (authenticated|logged in|signed in)/i.test(msg)) throw err
-          }
-        }
-        if (this.disposed) throw new PluginDisposedError()
-        // Unbounded waits above (initialize/authenticate, possibly gated for a
-        // long time): re-check before touching storage or the ACP session.
-        throwIfStale()
-        // Code Mode by default: attaches only the single 'oc' Code Mode MCP server.
-        // Pure ACP opt-out uses zero bridged MCPs, 100% native agy acp.
-        const mcpServers = codeModeEnabled
-          ? [
-              {
-                type: "http" as const,
-                name: "oc",
-                url: relayUrl,
-                headers: this.mcpRelay.authHeaders(),
-              },
-            ]
-          : []
-
-        const storedId = skipResumeForRefresh
-          ? undefined
-          : (s.acpSessionId ?? (await this.runStorageGet(s.sessionID)))
-        if (s.startGeneration !== startGeneration) throw new StaleAcpStartError()
-        if (this.disposed) throw new PluginDisposedError()
-        let res: any
-        if (storedId) {
-          try {
-            res = await proc.resumeSession({
-              sessionId: storedId,
-              cwd: s.cwd,
-              mcpServers,
-            })
-          } catch {
-            res = undefined
-          }
-          if (s.startGeneration !== startGeneration) throw new StaleAcpStartError()
-        } else if (s.forkParentSessionID && typeof (proc as any).forkSession === "function") {
-          const parentSid = s.forkParentSessionID
-          const parentAcpId =
-            this.sessions.get(parentSid)?.acpSessionId ?? (await this.runStorageGet(parentSid))
-          if (parentAcpId) {
-            try {
-              res = await proc.forkSession({
-                sessionId: parentAcpId,
-                cwd: s.cwd,
-                mcpServers,
-              })
-              if (res?.sessionId) {
-                s.forkParentSessionID = undefined
-              }
-            } catch {
-              res = undefined
-            }
-          }
-          if (s.startGeneration !== startGeneration) throw new StaleAcpStartError()
-        }
-
-        if (this.disposed) throw new PluginDisposedError()
-        if (!res?.sessionId) {
-          freshSession = true
-          s.forkParentSessionID = undefined
-          res = await proc.newSession({
-            cwd: s.cwd,
-            mcpServers,
-          })
-        }
-
-        if (this.disposed) throw new PluginDisposedError()
-        // Mode flipped (or session reset) while this start was in flight:
-        // let the catch block dispose the stale proc without installing it.
-        throwIfStale()
-        if (s.proc && !s.proc.isClosed && s.acpSessionId) {
-          // Lost a concurrent-start race after the entry check (defense in
-          // depth — the join loop above normally prevents this): dispose our
-          // just-created proc and adopt the winner instead of orphaning it.
-          disposedByBridge = true
-          this.workerPool.markIntentionalDispose(proc)
-          await proc.dispose()
-          adoption.winner = { proc: s.proc, acpSessionId: s.acpSessionId }
-          return
-        }
-        s.proc = proc
-        s.procCwd = s.cwd
-        s.acpSessionId = String(res.sessionId)
-        s.acpToolsSignature = acpToolsSignatureFor(s)
-        s.lastError = null
-        // A warm-driven fresh *replacement* (a stored id existed but resume
-        // failed) owns no server-side history: arm the text-handoff restore
-        // consumed by the first real turn. Persisting is deferred until that
-        // first turn consumes `pendingFreshHandoff` (see doStream): a bridge
-        // restart before turn 1 then still resumes the prior id, fails resume,
-        // and re-arms the handoff instead of silently adopting an empty fresh
-        // session with the flag lost. Brand-new warms (no prior stored id)
-        // persist immediately so LRU eviction keeps a resumable id.
-        if (freshSession && opts?.markFreshHandoff && storedId) {
-          s.pendingFreshHandoff = true
-        } else if (!s.pendingFreshHandoff) {
-          await this.runStorageSet(s.sessionID, s.acpSessionId)
-        }
-
-        this.healthStore.adoptLiveSessionModels(res, this.disposed)
-
-        const wireMode = this.resolveWireAcpMode(s)
-        await proc.setMode(s.acpSessionId, wireMode).catch(() => {})
-        s.lastModeApplied = wireMode
-        if (this.disposed) throw new PluginDisposedError()
-      } catch (err) {
-        disposedByBridge = true
-        this.workerPool.markIntentionalDispose(proc)
-        if (s.proc === proc) {
-          s.proc = undefined
-          s.procCwd = undefined
-          s.acpSessionId = undefined
-          s.acpToolsSignature = undefined
-        }
-        await proc.dispose()
-        throw err
-      }
-    })()
-
-    s.startLock = startPromise.finally(() => {
-      s.startLock = undefined
-    })
-    try {
-      await s.startLock
-    } catch (err) {
-      // Our own start was superseded mid-flight (mode flip / reset): the stale
-      // proc was already disposed without being installed. Foreground turns
-      // retry once with the current mode (each retry needs a fresh
-      // invalidation, so no loop); background warms stay quiet so a reset
-      // really tears down instead of eagerly reinstalling behind it.
-      if (err instanceof StaleAcpStartError && !this.disposed) {
-        if (opts?.retryOnStale === false) throw err
-        return this.ensureAcpSession(s, opts)
-      }
-      throw err
-    }
-    // Adopted a concurrent winner that installed while we were in flight
-    // (defense-in-depth; the join loop above normally prevents this).
-    const winner = adoption.winner
-    if (winner) {
-      if (this.disposed) throw new PluginDisposedError()
-      this.notifyChanged(s.sessionID)
-      return { proc: winner.proc, acpSessionId: winner.acpSessionId, freshSession: false }
-    }
-    if (this.disposed || !s.proc || !s.acpSessionId) {
-      throw new PluginDisposedError()
-    }
-    this.notifyChanged(s.sessionID)
-    return { proc: s.proc, acpSessionId: s.acpSessionId, freshSession }
+    return this.lifecycle.ensureAcpSession(s, opts)
   }
 
   private handleProcExit(
@@ -1999,43 +1444,7 @@ export class SessionBridgeManager {
     tail: string,
     disposedByBridge = false,
   ): void {
-    this.workerPool.unregisterProc(proc)
-    this.clearIdleTracking(s.sessionID)
-    if (
-      disposedByBridge ||
-      this.disposed ||
-      this.workerPool.isIntentionallyDisposed(proc) ||
-      (s.proc && s.proc !== proc)
-    ) {
-      return
-    }
-    s.lastError = `agy acp exited (code=${code}, signal=${signal})${tail ? `: ${tail.split("\n").at(-1)}` : ""}`
-    s.acpSessionId = undefined
-    s.acpToolsSignature = undefined
-    s.lastModelId = undefined
-    s.lastModeApplied = undefined
-    s.settlingPrompt = undefined
-    s.pendingFreshHandoff = undefined
-    if (s.activeTurn) {
-      const turn = s.activeTurn
-      if (turn.flushTimer) {
-        clearTimeout(turn.flushTimer)
-        turn.flushTimer = undefined
-      }
-      this.finishControllerWithError(
-        turn,
-        new Error(s.lastError),
-      )
-      abortAndClearTurnPendingState(turn, "ACP process exited")
-      turn.bufferedParts.length = 0
-      s.activeTurn = undefined
-    }
-    if (s.proc === proc) {
-      s.proc = undefined
-      s.procCwd = undefined
-      s.procUsedForTurn = undefined
-    }
-    this.notifyChanged(s.sessionID)
+    this.lifecycle.handleProcExit(s, proc, code, signal, tail, disposedByBridge)
   }
 
   private handlePermissionRequest(

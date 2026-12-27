@@ -219,10 +219,10 @@ export function isRecoverableConversationLockError(message: string): boolean {
   if (!message || API_ERROR_ABORT_PATTERN.test(message)) return false
   if (/\b(?:aborted|cancelled|canceled|timed out)\b/i.test(message)) return false
   return (
-    /\bconversation\b[^\n]*(?:\blocked\b|\balready in use\b|\bin use\b|\banother process\b|\bnot found\b|\bdoes not exist\b)/i.test(
+    /\bconversation\b[^\n]*(?:\blocked\b|\balready in use\b|\bin use\b|\banother (?:process|window)\b|\bnot found\b|\bdoes not exist\b)/i.test(
       message,
     ) ||
-    /\bsession\b[^\n]*(?:\blocked\b|\balready in use\b|\bin use\b|\banother process\b|\bnot found\b|\bdoes not exist\b)/i.test(
+    /\bsession\b[^\n]*(?:\blocked\b|\balready in use\b|\bin use\b|\banother (?:process|window)\b|\bnot found\b|\bdoes not exist\b)/i.test(
       message,
     ) ||
     /\bdatabase is locked\b|\bSQLITE_BUSY\b|\block file\b[^\n]*(?:\bexists\b|\bin use\b)/i.test(

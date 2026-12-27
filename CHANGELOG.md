@@ -2,6 +2,12 @@
 
 All notable changes to `openchamber-antigravity-acp` are documented in this file.
 
+## [1.7.0] - 2026-12-27
+
+### Session Lifecycle Deep Module & Concurrency Race Hardening
+- **`AcpSessionLifecycleCoordinator` Deep-Module Extraction (`src/session-lifecycle.ts`, `src/session-bridge.ts`)**: Isolated `ensureAcpSession` (`resetLock` / `startLock` / `startGeneration` join barriers, hot `cwd` & `acpToolsSignature` refreshes, and `resume -> fork -> new` attachment), `promptWithLockRecovery`, serialized full/soft session resets, and unexpected worker exit handling out of `src/session-bridge.ts` (-591 net lines, bringing `src/session-bridge.ts` down to 2,296 lines).
+- **Lock-Recovery Interrupt Guard & Warm-Spare Stale-Boundary Cleanup (`src/session-lifecycle.ts`)**: Re-validated turn liveness after `proc.newSession` inside `promptWithLockRecovery` (closing aborted recovery sessions immediately so concurrent user interrupts or resets never resurrect wiped storage or fire zombie retry prompts, while adopting live catalog models and cleaning leaf checkpoints), and ensured claimed warm spares are disposed immediately if a stale generation flip or plugin disposal lands across the `claimWarmSpare` await boundary.
+
 ## [1.6.0] - 2026-12-27
 
 ### Stream Reducer Deep Module, Unified API-Error Teardown & SDK Sync
