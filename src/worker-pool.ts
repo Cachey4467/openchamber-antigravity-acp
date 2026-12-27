@@ -188,7 +188,7 @@ export class AcpWorkerPool<TSession extends PoolManagedSession = PoolManagedSess
         this.warmSpare = { proc, cwd: targetCwd, holder }
         this.armWarmSpareTimer()
       } catch {
-        this.activeProcs.delete(proc)
+        this.markIntentionalDispose(proc)
         try {
           await proc.dispose()
         } catch {}

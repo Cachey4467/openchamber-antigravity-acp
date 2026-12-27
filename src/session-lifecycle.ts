@@ -517,7 +517,8 @@ export class AcpSessionLifecycleCoordinator<
         turn.interrupted ||
         turn.abortedOnApiError ||
         s.activeTurn !== turn ||
-        proc.isClosed
+        proc.isClosed ||
+        s.proc !== proc
       ) {
         throw err
       }
@@ -557,7 +558,8 @@ export class AcpSessionLifecycleCoordinator<
         turn.interrupted ||
         turn.abortedOnApiError ||
         s.activeTurn !== turn ||
-        proc.isClosed
+        proc.isClosed ||
+        s.proc !== proc
       ) {
         throw err
       }
@@ -617,8 +619,12 @@ export class AcpSessionLifecycleCoordinator<
         turn.interrupted ||
         turn.abortedOnApiError ||
         s.activeTurn !== turn ||
-        proc.isClosed
+        proc.isClosed ||
+        s.proc !== proc
       ) {
+        if (!proc.isClosed) {
+          await proc.closeSession(freshSid).catch(() => {})
+        }
         throw err
       }
 
@@ -663,8 +669,10 @@ export class AcpSessionLifecycleCoordinator<
           s.proc = undefined
           s.procCwd = undefined
           s.acpSessionId = undefined
-          if (acpSid) await proc.closeSession(acpSid)
-          await proc.dispose()
+          if (acpSid && !proc.isClosed) {
+            await proc.closeSession(acpSid).catch(() => {})
+          }
+          await proc.dispose().catch(() => {})
         }
         s.acpSessionId = undefined
         s.acpToolsSignature = undefined
@@ -728,6 +736,7 @@ export class AcpSessionLifecycleCoordinator<
             ),
             new Promise<true>((resolve) => {
               settleTimer = setTimeout(() => resolve(true), this.settlingPromptTimeoutMs)
+              settleTimer.unref?.()
             }),
           ])
           if (settleTimer) clearTimeout(settleTimer)

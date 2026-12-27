@@ -101,6 +101,7 @@ export class AcpUpdateStreamReducer<
       turn.flushTimer = undefined
       this.tryFlushToolCalls(s, turn)
     }, 60)
+    turn.flushTimer.unref?.()
   }
 
   tryFlushToolCalls(_s: TSession, turn: ActiveTurn): void {
@@ -300,7 +301,7 @@ export class AcpUpdateStreamReducer<
         if (isTerminalToolStatus(status)) {
           turn.deferredSudoCommands?.delete(callId)
           emitNativeToolCallParts(turn, callId, deferredSudo.displayName, deferredSudo.rawInput)
-          const isError = status !== "completed"
+          const isError = status.trim().toLowerCase() !== "completed"
           const resultPayload = extractToolContentText(update)
           emitTurnPart(turn, {
             type: "tool-result",
@@ -324,7 +325,7 @@ export class AcpUpdateStreamReducer<
         if (isTerminalToolStatus(status)) {
           turn.deferredAskQuestions?.delete(callId)
           emitNativeToolCallParts(turn, callId, deferredAsk.displayName, deferredAsk.rawInput)
-          const isError = status !== "completed"
+          const isError = status.trim().toLowerCase() !== "completed"
           const resultPayload = extractToolContentText(update)
           emitTurnPart(turn, {
             type: "tool-result",
@@ -357,7 +358,7 @@ export class AcpUpdateStreamReducer<
           turn.deferredMcpWrappers?.delete(callId)
           emitNativeToolCallParts(turn, callId, deferredWrapper.displayName, nextRawInput)
           if (isTerminalToolStatus(status)) {
-            const isError = status !== "completed"
+            const isError = status.trim().toLowerCase() !== "completed"
             const resultPayload = extractToolContentText(update)
             emitTurnPart(turn, {
               type: "tool-result",
@@ -378,7 +379,7 @@ export class AcpUpdateStreamReducer<
         if (isTerminalToolStatus(status)) {
           turn.deferredMcpWrappers?.delete(callId)
           emitNativeToolCallParts(turn, callId, deferredWrapper.displayName, nextRawInput)
-          const isError = status !== "completed"
+          const isError = status.trim().toLowerCase() !== "completed"
           const resultPayload = extractToolContentText(update)
           emitTurnPart(turn, {
             type: "tool-result",
@@ -454,7 +455,7 @@ export class AcpUpdateStreamReducer<
       if (isTerminalToolStatus(status)) {
         turn.activeNativeTools.delete(callId)
         turn.backgroundNativeTools?.delete(callId)
-        const isError = status !== "completed"
+        const isError = status.trim().toLowerCase() !== "completed"
         const resultPayload = extractToolContentText(update)
         emitTurnPart(turn, {
           type: "tool-result",

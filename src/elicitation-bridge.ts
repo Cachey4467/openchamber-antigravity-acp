@@ -188,7 +188,8 @@ export function buildElicitationAnswerContent(
       if (!trimmed || trimmed === "Unanswered") continue
       const exact =
         q.choices.find((c) => c.label === entry) ??
-        q.choices.find((c) => c.label.trim() === trimmed)
+        q.choices.find((c) => c.label.trim() === trimmed) ??
+        q.choices.find((c) => c.value === trimmed)
       if (exact) {
         if (!matchedValues.includes(exact.value)) matchedValues.push(exact.value)
       } else {

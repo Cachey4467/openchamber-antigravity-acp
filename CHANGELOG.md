@@ -2,6 +2,13 @@
 
 All notable changes to `openchamber-antigravity-acp` are documented in this file.
 
+## [1.14.0] - 2026-12-27
+
+### Deep-Module Cross-Boundary Seam Hardening
+- **Terminal Native Tool Status Alignment (`src/bridge-policy.ts`, `src/update-stream-reducer.ts`)**: Aligned `isTerminalToolStatus` with `AcpProcess` by normalizing status casing and recognizing `"rejected"` and `"canceled"` alongside `"completed"`, `"failed"`, `"error"`, and `"cancelled"`, preventing rejected or canceled native tools from staying stuck in `turn.activeNativeTools` and deadlocking subsequent `"oc"` MCP flushes or mid-turn user steering.
+- **Resilient `resetSession` & Lock-Recovery Liveness Guards (`src/session-lifecycle.ts`)**: Caught `proc.closeSession` and `proc.dispose` errors inside `resetSession` so resetting a wedged or broken-stdin worker always completes process disposal, session-state clearing, checkpoint cleanup, and `removeStoredSessionId`; guarded `s.proc !== proc` after `setModel` inside `promptWithLockRecovery` and added `.unref?.()` to `softResetForHandoff` settling timers.
+- **Interaction Controller, Elicitation & Worker-Pool Hygiene (`src/interaction-controller.ts`, `src/elicitation-bridge.ts`, `src/worker-pool.ts`)**: Matched programmatic choice `const` values (`c.value`) in `buildElicitationAnswerContent`, switched the `question` tool presence check to `Object.hasOwn`, guarded and `.unref?.()`ed deferred steer-yield and sudo follow-up timers, and marked failed `ensureWarmSpare` workers with `markIntentionalDispose` before teardown.
+
 ## [1.13.0] - 2026-12-27
 
 ### Auxiliary Worker Slot-Leak Fix, Diagnostics Resilience & Persistence Cleanup

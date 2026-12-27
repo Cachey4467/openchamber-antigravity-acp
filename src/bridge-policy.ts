@@ -465,5 +465,13 @@ export function extractToolContentText(update: AcpSessionUpdate): unknown {
 }
 
 export function isTerminalToolStatus(status: string): boolean {
-  return status === "completed" || status === "failed" || status === "error" || status === "cancelled"
+  const norm = status.trim().toLowerCase()
+  return (
+    norm === "completed" ||
+    norm === "failed" ||
+    norm === "error" ||
+    norm === "cancelled" ||
+    norm === "canceled" ||
+    norm === "rejected"
+  )
 }

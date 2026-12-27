@@ -285,11 +285,12 @@ export class SessionInteractionController<
         if (turn.activePermissions === 0 && turn.pendingSteerYield) {
           // Defer past `AcpProcess.handleServerRequest` so the JSON-RPC
           // permission response is written to `agy acp` before `session/cancel`.
-          setTimeout(() => {
-            if (turn.pendingSteerYield) {
+          const t = setTimeout(() => {
+            if (!this.opts.isDisposed() && s.activeTurn === turn && turn.pendingSteerYield) {
               this.opts.requestSteerYield(s, turn)
             }
           }, 0)
+          t.unref?.()
         }
       }
     }
@@ -427,6 +428,7 @@ export class SessionInteractionController<
           Promise.allSettled(promptsToSettle),
           new Promise<void>((resolve) => {
             timer = setTimeout(resolve, this.settlingPromptTimeoutMs)
+            timer.unref?.()
           }),
         ])
         if (timer) clearTimeout(timer)
@@ -524,7 +526,7 @@ export class SessionInteractionController<
     if (
       !s.codeModeEnabled ||
       !s.contextSnapshot?.tools ||
-      !("question" in s.contextSnapshot.tools)
+      !Object.hasOwn(s.contextSnapshot.tools, "question")
     ) {
       throw new Error("OpenCode question tool is unavailable in this session")
     }
@@ -566,11 +568,12 @@ export class SessionInteractionController<
         // Defer to the next macrotask so `AcpProcess.handleServerRequest`
         // writes `{ jsonrpc: "2.0", id, result: outcome }` to `agy acp` stdin
         // strictly BEFORE any deferred `session/cancel` step-yield fires.
-        setTimeout(() => {
-          if (turn.pendingSteerYield) {
+        const t = setTimeout(() => {
+          if (!this.opts.isDisposed() && s.activeTurn === turn && turn.pendingSteerYield) {
             this.opts.requestSteerYield(s, turn)
           }
         }, 0)
+        t.unref?.()
       }
     }
 
