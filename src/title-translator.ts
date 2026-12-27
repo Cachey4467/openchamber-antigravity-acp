@@ -231,8 +231,10 @@ export function isDuplicateSubtitle(baseTitle: string, subtitle: string): boolea
   if (normSub.includes(normBase) && normBase.length / normSub.length >= 0.75) return true
   if (Math.min(normBase.length, normSub.length) >= 4) {
     if (bigramDiceSimilarity(normBase, normSub) >= 0.8) return true
-    const lcsSim = (2 * lcsLength(normBase, normSub)) / (normBase.length + normSub.length)
-    if (lcsSim >= 0.8) return true
+    if (normBase.length * normSub.length <= 65_536) {
+      const lcsSim = (2 * lcsLength(normBase, normSub)) / (normBase.length + normSub.length)
+      if (lcsSim >= 0.8) return true
+    }
     if (charMultisetDice(normBase, normSub) >= 0.85) return true
   }
   return false
@@ -344,11 +346,12 @@ export function unwrapPromptTitleMessage(text: string): string {
  * should be translated to Chinese.
  */
 export function shouldTranslateTitleToZh(title: string): boolean {
-  const trimmed = title.trim()
+  const trimmed = title.trim().replace(LEADING_TOPIC_PREFIX_PATTERN, "").trim()
   if (!trimmed || !/[A-Za-z]{2,}/.test(trimmed)) return false
   const cjkCount = (trimmed.match(/[\u4e00-\u9fff]/g) ?? []).length
   const asciiWordCount = (trimmed.match(/[A-Za-z][A-Za-z0-9_-]{1,}/g) ?? []).length
   if (cjkCount >= 2 && asciiWordCount <= 2) return false
+  if (cjkCount >= 4 && cjkCount >= asciiWordCount) return false
   return true
 }
 
@@ -357,14 +360,20 @@ export function shouldTranslateTitleToZh(title: string): boolean {
  * verbose prose responses (>200 chars before truncation).
  */
 export function cleanTranslatedTitle(raw: string, maxLen = 60): string | undefined {
-  const withoutThink = raw
-    .replace(/<think>[\s\S]*?<\/think>/gi, "")
-    .replace(/<think>[\s\S]*$/gi, "")
+  let withoutThink = raw
+    .replace(/<(?:think|thought)>[\s\S]*?<\/(?:think|thought)>/gi, "")
+    .replace(/<(?:think|thought)>[\s\S]*$/gi, "")
+    .trim()
+
+  const fenced = /^```[^\r\n]*\r?\n([\s\S]*?)\r?\n```$/m.exec(withoutThink)
+  if (fenced) {
+    withoutThink = fenced[1]!
+  }
 
   const firstLine = withoutThink
     .split(/\r?\n/)
     .map((line) => line.trim())
-    .find((line) => line.length > 0)
+    .find((line) => line.length > 0 && !/^```/.test(line))
   if (!firstLine) return undefined
 
   let cleaned = firstLine
@@ -628,9 +637,12 @@ export class DynamicTitleTranslator {
     if (typeof genText !== "function") return undefined
 
     let timer: ReturnType<typeof setTimeout> | undefined
+    const genPromise = Effect.runPromise(genText({ prompt, model: ref as any }))
+    // Prevent late rejection after a timeout from becoming an UnhandledPromiseRejection.
+    genPromise.catch(() => {})
     try {
       const res = await Promise.race([
-        Effect.runPromise(genText({ prompt, model: ref as any })),
+        genPromise,
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => reject(new Error("Title translation timed out")), this.timeoutMs)
           timer.unref?.()

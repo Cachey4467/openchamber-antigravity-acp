@@ -2,6 +2,13 @@
 
 All notable changes to `openchamber-antigravity-acp` are documented in this file.
 
+## [1.10.0] - 2026-12-27
+
+### Sudo Askpass Shim, MCP Relay JSON-RPC & Title Translator Hardening
+- **POSIX `SUDO_ASKPASS` Shim Subcommand Flag Boundary & Substitution Rewrite (`src/sudo-secret.ts`)**: Fixed the generated `$d/bin/sudo` shim's option loop to stop scanning at the first subcommand token (and skip flag-value pairs like `-u root` / `-h host`) so common interactive commands carrying subcommand flags such as `sudo tail -n 50 ...`, `sudo df -h`, or `sudo -u postgres psql -h localhost` no longer bypass `SUDO_ASKPASS` after password entry; propagated `/usr/bin/sudo` & `/bin/sudo` rewrites inside `$(...)` and backtick command substitutions; added option-value handling for `nice`, `stdbuf`, and `ionice` wrappers.
+- **MCP Relay JSON-RPC Error Correlation, Param Validation & Fast 413 (`src/mcp-relay.ts`)**: Preserved the caller's JSON-RPC `id` when tool/resource handlers throw (`-32603` internal error instead of returning `id: null`), validated `tools/call` non-empty `name` & object `arguments` (`-32602`) and JSON-RPC `id` types (`-32600`), added early `Content-Length` 413 fast-rejection before buffering, and cleaned up listeners on premature client abort/close.
+- **Title Translator Hygiene & Unhandled-Rejection Safety (`src/title-translator.ts`)**: Attached a `.catch(() => {})` sink to timed-out `experimental.generate.text` promises to prevent late `UnhandledPromiseRejection` crashes, stripped `<thought>` tags and markdown fenced code blocks in `cleanTranslatedTitle`, ignored leading `[topic]` prefixes and mixed technical Chinese titles in `shouldTranslateTitleToZh`, and bounded quadratic LCS comparisons on pathological multi-kilobyte titles.
+
 ## [1.9.1] - 2026-12-27
 
 ### Windows CI Fixture & Release Packaging

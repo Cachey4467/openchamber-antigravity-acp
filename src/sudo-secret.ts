@@ -64,16 +64,32 @@ const SUDO_ASKPASS_WRAPPER_SCRIPT = [
   "      ;;",
   "  esac",
   "fi",
+  'skip_next=0',
   'for a in "$@"; do',
+  '  if [ "$skip_next" -eq 1 ]; then',
+  '    skip_next=0',
+  '    continue',
+  '  fi',
   '  case "$a" in',
-  "    -n|--non-interactive|-K|--remove-timestamp|-V|--version|-h|--help)",
+  '    --)',
+  '      break',
+  '      ;;',
+  '    -n|--non-interactive|-K|--remove-timestamp|-V|--version|--help)',
   '      exec "$real_sudo" "$@"',
-  "      ;;",
-  "    --)",
-  "      break",
-  "      ;;",
-  "  esac",
-  "done",
+  '      ;;',
+  '    -[nKV]*|-[AEHbiklmPsSv][nKV]*|-[AEHbiklmPsSv][AEHbiklmPsSv][nKV]*)',
+  '      exec "$real_sudo" "$@"',
+  '      ;;',
+  '    -C|-D|-g|-h|-p|-R|-r|-t|-T|-U|-u|--close-from|--chdir|--group|--host|--prompt|--chroot|--role|--type|--command-timeout|--other-user|--user)',
+  '      skip_next=1',
+  '      ;;',
+  '    -*)',
+  '      ;;',
+  '    *)',
+  '      break',
+  '      ;;',
+  '  esac',
+  'done',
   'SUDO_ASKPASS="$d/askpass" exec "$real_sudo" -A "$@"',
   "EOF",
   'chmod 700 "$d/askpass" "$d/bin/sudo"',
@@ -97,6 +113,12 @@ interface ShellToken {
 const ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*\+?=/
 
 const SIMPLE_WRAPPERS = new Set(["exec", "nohup", "time", "nice", "setsid", "stdbuf", "ionice", "chrt"])
+
+const SIMPLE_WRAPPER_OPTS_WITH_ARG: Readonly<Record<string, ReadonlySet<string>>> = {
+  nice: new Set(["-n", "--adjustment"]),
+  stdbuf: new Set(["-i", "--input", "-o", "--output", "-e", "--error"]),
+  ionice: new Set(["-c", "--class", "-n", "--classdata", "-p", "-P", "-u"]),
+}
 
 const ENV_OPTS_WITH_ARG = new Set(["-u", "--unset", "-C", "--chdir", "-S", "--split-string", "-a", "--argv0"])
 
@@ -518,6 +540,7 @@ function isInteractiveSudoInvocation(args: readonly ShellToken[]): boolean {
 interface SudoAnalysis {
   readonly interactive: boolean
   readonly normalizedCommand: string
+  readonly absoluteSudoSpans: ReadonlyArray<{ readonly start: number; readonly end: number }>
 }
 
 function analyzeSudoCommand(command: string): SudoAnalysis {
@@ -525,6 +548,7 @@ function analyzeSudoCommand(command: string): SudoAnalysis {
   let expectCommand = true
   let skipRedirTarget = false
   let wrapperMode: "none" | "env" | "command" | "simple" | "timeout_opts" | "timeout_dur" = "none"
+  let activeSimpleWrapper = ""
   let skipOptionValue = false
   let interactive = false
   const absoluteSudoSpans: Array<{ readonly start: number; readonly end: number }> = []
@@ -537,6 +561,14 @@ function analyzeSudoCommand(command: string): SudoAnalysis {
         const inner = analyzeSudoCommand(sub.expr)
         if (inner.interactive) {
           interactive = true
+          for (const span of inner.absoluteSudoSpans) {
+            const absStart = sub.offset + span.start
+            const absEnd = sub.offset + span.end
+            const slice = command.slice(absStart, absEnd)
+            if (slice === "/usr/bin/sudo" || slice === "/bin/sudo") {
+              absoluteSudoSpans.push({ start: absStart, end: absEnd })
+            }
+          }
         }
       }
     }
@@ -545,6 +577,7 @@ function analyzeSudoCommand(command: string): SudoAnalysis {
       expectCommand = true
       skipRedirTarget = false
       wrapperMode = "none"
+      activeSimpleWrapper = ""
       skipOptionValue = false
       idx++
       continue
@@ -623,6 +656,12 @@ function analyzeSudoCommand(command: string): SudoAnalysis {
     } else if (wrapperMode === "simple") {
       if (val === "--") {
         wrapperMode = "none"
+        activeSimpleWrapper = ""
+        idx++
+        continue
+      }
+      if (SIMPLE_WRAPPER_OPTS_WITH_ARG[activeSimpleWrapper]?.has(val)) {
+        skipOptionValue = true
         idx++
         continue
       }
@@ -631,6 +670,7 @@ function analyzeSudoCommand(command: string): SudoAnalysis {
         continue
       }
       wrapperMode = "none"
+      activeSimpleWrapper = ""
     } else if (wrapperMode === "timeout_opts") {
       if (val === "--") {
         wrapperMode = "timeout_dur"
@@ -673,6 +713,7 @@ function analyzeSudoCommand(command: string): SudoAnalysis {
     }
     if (SIMPLE_WRAPPERS.has(val)) {
       wrapperMode = "simple"
+      activeSimpleWrapper = val
       idx++
       continue
     }
@@ -713,19 +754,20 @@ function analyzeSudoCommand(command: string): SudoAnalysis {
   }
 
   if (!interactive) {
-    return { interactive: false, normalizedCommand: command }
+    return { interactive: false, normalizedCommand: command, absoluteSudoSpans: [] }
   }
 
   if (absoluteSudoSpans.length === 0) {
-    return { interactive: true, normalizedCommand: command }
+    return { interactive: true, normalizedCommand: command, absoluteSudoSpans: [] }
   }
 
+  const orderedSpans = [...absoluteSudoSpans].sort((a, b) => a.start - b.start)
   let normalized = command
-  for (let s = absoluteSudoSpans.length - 1; s >= 0; s--) {
-    const span = absoluteSudoSpans[s]
+  for (let s = orderedSpans.length - 1; s >= 0; s--) {
+    const span = orderedSpans[s]
     normalized = `${normalized.slice(0, span.start)}sudo${normalized.slice(span.end)}`
   }
-  return { interactive: true, normalizedCommand: normalized }
+  return { interactive: true, normalizedCommand: normalized, absoluteSudoSpans: orderedSpans }
 }
 
 export function readCommandLineFromToolInput(rawInput: unknown): string | undefined {

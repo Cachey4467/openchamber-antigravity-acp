@@ -83,6 +83,8 @@ function readBoundedRequestBody(req: http.IncomingMessage, maxBytes: number): Pr
       req.off("data", onData)
       req.off("end", onEnd)
       req.off("error", onError)
+      req.off("aborted", onAbort)
+      req.off("close", onClose)
     }
 
     const onData = (chunk: Buffer | string) => {
@@ -115,9 +117,25 @@ function readBoundedRequestBody(req: http.IncomingMessage, maxBytes: number): Pr
       reject(err)
     }
 
+    const onAbort = () => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(new Error("MCP request aborted before body completed"))
+    }
+
+    const onClose = () => {
+      if (settled || req.complete) return
+      settled = true
+      cleanup()
+      reject(new Error("MCP request closed before body completed"))
+    }
+
     req.on("data", onData)
     req.on("end", onEnd)
     req.on("error", onError)
+    req.on("aborted", onAbort)
+    req.on("close", onClose)
   })
 }
 
@@ -290,6 +308,7 @@ export class McpRelayServer {
   }
 
   private async handleHttp(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    let requestId: string | number | null = null
     try {
       const auth = req.headers["authorization"]
       if (!verifyBearerHeader(auth, this.token)) {
@@ -337,6 +356,32 @@ export class McpRelayServer {
       if (req.method !== "POST") {
         res.writeHead(405, { "Content-Type": "application/json" })
         res.end(JSON.stringify({ error: "Method not allowed" }))
+        return
+      }
+
+      const declaredLength = Number(req.headers["content-length"])
+      if (Number.isFinite(declaredLength) && declaredLength > this.maxBodyBytes) {
+        const body = Buffer.from(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: null,
+            error: {
+              code: -32600,
+              message: `MCP request body exceeded ${this.maxBodyBytes} bytes`,
+            },
+          }),
+          "utf8",
+        )
+        res.writeHead(413, {
+          "Content-Type": "application/json",
+          "Content-Length": String(body.byteLength),
+          Connection: "close",
+        })
+        res.end(body, () => {
+          try {
+            req.destroy()
+          } catch {}
+        })
         return
       }
 
@@ -390,13 +435,30 @@ export class McpRelayServer {
       }
 
       const id = msg.id
+      if (
+        id !== undefined &&
+        id !== null &&
+        typeof id !== "string" &&
+        (typeof id !== "number" || !Number.isFinite(id))
+      ) {
+        res.writeHead(400, { "Content-Type": "application/json" })
+        res.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: null,
+            error: { code: -32600, message: "Invalid Request: id must be a string, number, or null" },
+          }),
+        )
+        return
+      }
+      requestId = typeof id === "number" || typeof id === "string" ? id : null
       const method = typeof msg.method === "string" ? msg.method : ""
       if (!method) {
         res.writeHead(400, { "Content-Type": "application/json" })
         res.end(
           JSON.stringify({
             jsonrpc: "2.0",
-            id: typeof id === "number" || typeof id === "string" ? id : null,
+            id: requestId,
             error: { code: -32600, message: "Invalid Request: method must be a non-empty string" },
           }),
         )
@@ -470,6 +532,24 @@ export class McpRelayServer {
           ],
         }
       } else if (method === "tools/call") {
+        const toolName = typeof params.name === "string" ? params.name.trim() : ""
+        if (!toolName) {
+          this.sendJsonRpc(res, {
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32602, message: "Invalid params: tool name must be a non-empty string" },
+          })
+          return
+        }
+        const toolArgs = params.arguments === undefined ? {} : params.arguments
+        if (typeof toolArgs !== "object" || toolArgs === null || Array.isArray(toolArgs)) {
+          this.sendJsonRpc(res, {
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32602, message: "Invalid params: arguments must be a JSON object" },
+          })
+          return
+        }
         const ac = new AbortController()
         const onClose = () => {
           if (!res.writableFinished) ac.abort()
@@ -478,8 +558,8 @@ export class McpRelayServer {
         try {
           result = await this.handlers.callTool(
             sessionID,
-            String(params.name ?? ""),
-            params.arguments ?? {},
+            toolName,
+            toolArgs,
             ac.signal,
           )
         } finally {
@@ -505,7 +585,7 @@ export class McpRelayServer {
         res.end(
           JSON.stringify({
             jsonrpc: "2.0",
-            id: null,
+            id: requestId,
             error: {
               code: -32603,
               message: err instanceof Error ? err.message : String(err),
